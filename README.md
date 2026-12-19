@@ -11,7 +11,7 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.4.1.jar --help
+java -jar target/miku-rdb-select-0.4.2.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
@@ -38,7 +38,7 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 Pass one UTF-8 JSON request through standard input or supply a file path via `--input`.
 
 ```sh
-java -jar target/miku-rdb-select-0.4.1.jar query \
+java -jar target/miku-rdb-select-0.4.2.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
@@ -48,13 +48,40 @@ JSON
 
 Add `"metadata":{"database":true}` to the request to opt in to `-database-metadata.json`. Without that field, no database metadata lookup is performed.
 
+The request object accepts only `sql`, `parameters`, and optional `metadata`. `sql` must be a non-empty string and `parameters` must be an array. Each parameter has exactly `type` and `value`. Integer parameters must fit their JDBC range, decimals are strings, and a typed `null` binds SQL NULL. Date and timestamp strings are passed to JDBC's value parsers. `metadata` must be an object containing only optional boolean `database`. Unknown fields are rejected. The complete UTF-8 request is limited to 1 MiB.
+
 Supported parameter types are `INTEGER`, `BIGINT`, `DECIMAL`, `VARCHAR`, `DATE`, and `TIMESTAMP`. Supply decimals as strings and use a typed `null` for SQL NULL. Dates use `YYYY-MM-DD`; timestamps use a local date and time such as `2026-12-19T12:30:00`. Duplicate result labels and unsupported result types are rejected. Oracle DATE results are retrieved with their time component, and TIMESTAMP results use the standard JDBC timestamp getter. Oracle-specific time-zone types and LOBs are not supported yet. Oracle JDBC behavior remains unverified against an actual database.
 
-Each invocation uses a new date and sequence under `workplace/YYYYMMDD/miku-rdb-query/`. The input and output paths must be ignored and untracked in the target Git repository. Before putting sensitive data in any query, confirm the target repository's exclusion rules. Standard output returns a JSON object with absolute paths to the saved input, status and, when present, rows, result metadata, database metadata, and connection metadata. Read the status before using rows. A missing status means completion is unknown.
+Each invocation uses the current Asia/Tokyo date and the first unused five-digit sequence under `workplace/YYYYMMDD/miku-rdb-query/`. The input and all possible output paths must be ignored and untracked in the target Git repository. Before putting sensitive data in any query, confirm the target repository's exclusion rules. Standard output returns a JSON object with absolute paths to the saved input and status, plus `rows` when the rows file exists, `metadata` when result metadata was written, `databaseMetadata` when requested metadata was written, and `connection` when a connection metadata snapshot was written. Read the status before using rows. A missing status means completion is unknown.
 
 Result columns use JDBC type-specific getters. Character values become JSON strings, integer values and finite floating-point values become JSON numbers, booleans become JSON booleans, and SQL NULL becomes JSON null. DECIMAL and NUMERIC values are strings to preserve decimal precision. DATE, TIME and TIMESTAMP values are strings. Unsupported JDBC types, including LOBs, binary values and time-zone-aware columns, are rejected. Non-finite floating-point values are rejected.
 
 `rows.jsonl` contains one object per row and no diagnostic output. The actual filenames use the input stem followed by `-rows.jsonl`, `-status.json`, and `-metadata.json`; when `metadata.database` is `true`, `-database-metadata.json` is also written. When the connection config contains any of `id`, `displayName`, or `description`, the CLI also saves those fields in `-connection.json` and returns its absolute path as `connection` in the standard-output JSON object. This snapshot does not contain JDBC URLs, usernames, or credentials. Both `-connection.json` and `-status.json` are pretty-printed as multi-line JSON. `resultComplete` applies to the submitted SQL including any SQL row limit.
+
+For a successful run with connection metadata and database metadata enabled, stdout has this shape. Paths are absolute and use the same run stem.
+
+```json
+{"input":"/project/workplace/20261219/miku-rdb-query/miku-rdb-query-20261219-00001.json","status":"/project/workplace/20261219/miku-rdb-query/miku-rdb-query-20261219-00001-status.json","rows":"/project/workplace/20261219/miku-rdb-query/miku-rdb-query-20261219-00001-rows.jsonl","metadata":"/project/workplace/20261219/miku-rdb-query/miku-rdb-query-20261219-00001-metadata.json","databaseMetadata":"/project/workplace/20261219/miku-rdb-query/miku-rdb-query-20261219-00001-database-metadata.json","connection":"/project/workplace/20261219/miku-rdb-query/miku-rdb-query-20261219-00001-connection.json"}
+```
+
+For the two-row example, `-rows.jsonl` contains one object per physical line.
+
+```jsonl
+{"ORDER_ID":101,"CUSTOMER_ID":42}
+{"ORDER_ID":102,"CUSTOMER_ID":57}
+```
+
+The configured connection snapshot contains only the configured display metadata.
+
+```json
+{
+  "id" : "sv001",
+  "displayName" : "Sales database",
+  "description" : "Read-only reporting connection"
+}
+```
+
+The examples in this document are illustrative. JDBC metadata values such as precision, remarks, generated-column flags, and even source names vary by driver. `bytesEmitted` is the exact UTF-8 byte count including line feeds for the example rows; with the compact JSON shown above it is 68.
 
 ## Result-column metadata
 
@@ -62,7 +89,33 @@ After a result set is opened, the CLI saves `-metadata.json` before reading rows
 
 The object uses `schemaVersion: 2` and contains `queryId` and an ordered `columns` array. Each column records its one-based `index`, `columnLabel`, `columnName`, `catalogName`, `schemaName`, `tableName`, JDBC `columnType`, database `columnTypeName`, `precision`, `scale`, and `nullable` as `yes`, `no`, or `unknown`. The precision and scale are reported by the driver and may not represent useful values for every type. When the driver reports those operations unsupported, the corresponding field is JSON null. Metadata may reveal column names, schema names, table names, and database type information, so keep it in the same Git-ignored area as query results.
 
-When requested, `-database-metadata.json` contains one entry for each result column, using `DatabaseMetaData.getColumns()` fields such as `tableCatalog`, `tableSchema`, `tableName`, `columnName`, `dataType`, `typeName`, `columnSize`, `decimalDigits`, `nullable`, `remarks`, `columnDef`, `ordinalPosition`, `isAutoIncrement`, and `isGeneratedColumn`, plus `resultColumnIndex` and `sourceStatus`. Each column object is one JSON line. Source metadata is matched only when the driver reports the source table and column; expressions or unavailable source names are marked instead of guessed. For Oracle, this request enables `remarksReporting` to include comments; Oracle documents a performance cost for enabling remarks reporting.
+Complete example for a two-column query. The outer object is formatted across lines and every column object occupies one physical line.
+
+```json
+{
+  "schemaVersion": 2,
+  "queryId": "miku-rdb-query-20261219-00001",
+  "columns": [
+    {"index": 1, "columnLabel": "ORDER_ID", "columnName": "ORDER_ID", "catalogName": null, "schemaName": "SALES", "tableName": "ORDERS", "columnType": 4, "columnTypeName": "INTEGER", "precision": 32, "scale": 0, "nullable": "no"},
+    {"index": 2, "columnLabel": "CUSTOMER_ID", "columnName": "CUSTOMER_ID", "catalogName": null, "schemaName": "SALES", "tableName": "ORDERS", "columnType": 4, "columnTypeName": "INTEGER", "precision": 32, "scale": 0, "nullable": "yes"}
+  ]
+}
+```
+
+When requested, `-database-metadata.json` contains one entry for each result column, using `DatabaseMetaData.getColumns()` fields. Output keys are camelCase forms of the JDBC column names: `tableCatalog`, `tableSchema`, `tableName`, `columnName`, `dataType`, `typeName`, `columnSize`, `decimalDigits`, `nullable`, `remarks`, `columnDef`, `ordinalPosition`, `isAutoIncrement`, and `isGeneratedColumn`, plus `resultColumnIndex` and `sourceStatus`. The result index is one-based. Text and numeric source values unavailable from the driver are JSON null. Each column object is one physical JSON line. `sourceStatus` is `matched` when exactly one source column was identified, `not_found` when no exact source match exists, `ambiguous` when multiple matches exist, and `unavailable` when the driver cannot provide source names or the lookup fails. Unmatched columns contain only `resultColumnIndex` and `sourceStatus`. Expressions are not guessed. For Oracle, this request enables `remarksReporting` to include comments; this can make metadata lookup slower.
+
+```json
+{
+  "schemaVersion": 1,
+  "queryId": "miku-rdb-query-20261219-00001",
+  "columns": [
+    {"resultColumnIndex": 1, "tableCatalog": null, "tableSchema": "SALES", "tableName": "ORDERS", "columnName": "ORDER_ID", "dataType": 4, "typeName": "INTEGER", "columnSize": 32, "decimalDigits": 0, "nullable": "no", "remarks": "Order identifier", "columnDef": null, "ordinalPosition": 1, "isAutoIncrement": "NO", "isGeneratedColumn": "NO", "sourceStatus": "matched"},
+    {"resultColumnIndex": 2, "tableCatalog": null, "tableSchema": "SALES", "tableName": "ORDERS", "columnName": "CUSTOMER_ID", "dataType": 4, "typeName": "INTEGER", "columnSize": 32, "decimalDigits": 0, "nullable": "yes", "remarks": null, "columnDef": null, "ordinalPosition": 2, "isAutoIncrement": "NO", "isGeneratedColumn": "NO", "sourceStatus": "matched"}
+  ]
+}
+```
+
+The two output paths share the same `queryId`; each `columns` entry remains on one line in the saved file.
 
 ## Limits and safety
 
@@ -72,7 +125,40 @@ The CLI performs no SQL syntax or SELECT validation in this version. Send one SE
 
 Timeout behavior, including result fetching and cancellation, depends on the JDBC driver. A timeout does not establish that server-side work has stopped. The CLI does not coordinate concurrent processes. Agents should execute queries sequentially and avoid automatic retries after timeouts.
 
-Status values include `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. Exit codes are 0 for complete results, 2 for rejected input, 3 for an output limit, 4 for timeout, 5 for SQL errors and 6 for internal or file errors.
+Status values include `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. A status file contains `schemaVersion`, `queryId`, `phase`, `status`, `resultComplete`, `rowsEmitted`, and `bytesEmitted`. On failures after reservation it also contains `diagnosticCode`. JDBC exceptions add `sqlState` (JSON null when the driver supplies none) and `vendorCode`, including 0 when that is the driver's code. `phase` is the last processing stage reached: `connect`, `prepare`, `execute`, `metadata`, `fetch`, or `complete`. It remains `complete` after a successful query even when a row or byte limit made `resultComplete` false. Diagnostic codes are `JDBC_TIMEOUT`, `JDBC_ERROR`, `INVALID_REQUEST`, and `INTERNAL_ERROR`. The tool's SQLState values are `MKR01` for duplicate result labels, `MKR02` for an unsupported Oracle time-zone type, and `MKR03` for an unsupported JDBC result type. Other SQLState and vendorCode values are supplied by the driver. Raw exception messages, SQL text, and credentials are omitted.
+
+Successful status example:
+
+```json
+{
+  "schemaVersion" : 1,
+  "queryId" : "miku-rdb-query-20261219-00001",
+  "phase" : "complete",
+  "status" : "success",
+  "resultComplete" : true,
+  "rowsEmitted" : 2,
+  "bytesEmitted" : 68
+}
+```
+
+Failure status example for a duplicate result label:
+
+```json
+{
+  "schemaVersion" : 1,
+  "queryId" : "miku-rdb-query-20261219-00002",
+  "phase" : "metadata",
+  "status" : "sql_error",
+  "resultComplete" : false,
+  "diagnosticCode" : "JDBC_ERROR",
+  "sqlState" : "MKR01",
+  "vendorCode" : 0,
+  "rowsEmitted" : 0,
+  "bytesEmitted" : 0
+}
+```
+
+Exit codes are 0 for complete results, 2 for rejected input, 3 for an output limit, 4 for timeout, 5 for SQL errors, and 6 for internal or file errors. Failures before the request file is reserved have no status or stdout path object. If status writing fails after reservation, the CLI prints `Cannot write status` and returns 6 without the path object. Other post-reservation query failures still return the path object when status writing succeeds.
 
 Oracle-specific plans and Resource Manager integration are not implemented. See [TODO.md](TODO.md) for remaining work and test coverage.
 

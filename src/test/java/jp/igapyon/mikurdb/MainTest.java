@@ -36,6 +36,7 @@ class MainTest {
     assertTrue(new String(statusBytes,StandardCharsets.UTF_8).contains("\n  \"schemaVersion\""));
     JsonNode status=Main.JSON.readTree(statusBytes);
     assertTrue(status.path("resultComplete").asBoolean());assertEquals(1,status.path("rowsEmitted").asInt());
+    assertEquals("complete",status.path("phase").asText());
     assertTrue(result.has("connection"));
     byte[] connectionBytes=Files.readAllBytes(Paths.get(result.path("connection").asText()));
     assertTrue(new String(connectionBytes,StandardCharsets.UTF_8).contains("\n  \"id\""));
@@ -91,6 +92,35 @@ class MainTest {
     assertEquals("ID",metadata.path("columns").get(0).path("columnName").asText());
   }
 
+  @Test void connectionFailureStatusKeepsConnectPhase() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+    com.fasterxml.jackson.databind.node.ObjectNode config=Main.JSON.createObjectNode();
+    config.put("url","jdbc:h2:invalid:bad");
+    config.put("driverClass","org.h2.Driver");
+    config.put("driverJar",jar);
+    Path configPath=root.resolve("connection.json");
+    Files.write(configPath,Main.JSON.writeValueAsBytes(config));
+    String request="{\"sql\":\"SELECT 1\",\"parameters\":[]}";
+    ByteArrayOutputStream stdout=new ByteArrayOutputStream();
+    ByteArrayOutputStream stderr=new ByteArrayOutputStream();
+
+    int exit=Main.run(new String[]{"query","--project-root",root.toString(),"--config",configPath.toString(),"--input","-"},
+        new ByteArrayInputStream(request.getBytes(StandardCharsets.UTF_8)),new PrintStream(stdout),new PrintStream(stderr));
+
+    assertEquals(5,exit);
+    JsonNode paths=Main.JSON.readTree(stdout.toByteArray());
+    JsonNode status=Main.JSON.readTree(Files.readAllBytes(Paths.get(paths.path("status").asText())));
+    assertEquals("connect",status.path("phase").asText());
+    assertEquals("sql_error",status.path("status").asText());
+    assertEquals("JDBC_ERROR",status.path("diagnosticCode").asText());
+    assertFalse(status.path("resultComplete").asBoolean());
+    assertTrue(status.has("sqlState"));
+    assertTrue(status.has("vendorCode"));
+    assertFalse(stderr.toString("UTF-8").contains("jdbc:h2:invalid:bad"));
+  }
+
   @Test void rejectsWhenOutputIsNotIgnored() throws Exception {
     Process git=new ProcessBuilder("git","init","-q",root.toString()).start();assertEquals(0,git.waitFor());
     Path config=root.resolve("config.json");
@@ -114,6 +144,7 @@ class MainTest {
     JsonNode first=Main.JSON.readTree(out.toByteArray());
     JsonNode status=Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("status").asText())));
     assertEquals("row_limit",status.path("status").asText());
+    assertEquals("complete",status.path("phase").asText());
     assertEquals("X",Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("metadata").asText()))).path("columns").get(0).path("columnLabel").asText());
     assertEquals(10000,status.path("rowsEmitted").asInt());
     assertFalse(status.path("resultComplete").asBoolean());
@@ -244,6 +275,21 @@ class MainTest {
     assertTrue(column.path("precision").isNull());assertTrue(column.path("scale").isNull());
     assertEquals("unknown",column.path("nullable").asText());
   }
+  @Test void unsupportedResultTypesAreRejectedBeforeFetchingRows() throws Exception {
+    ResultSetMetaData md=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
+      switch(method.getName()) {
+        case "getColumnCount": return 1;
+        case "getColumnLabel": return "CLOB_VALUE";
+        case "getColumnType": return Types.CLOB;
+        case "getColumnTypeName": return "CLOB";
+        default: throw new UnsupportedOperationException(method.getName());
+      }
+    });
+    SQLException error=assertThrows(SQLException.class,()->Main.validateResultMetadata(md,false));
+    assertEquals("MKR03",error.getSQLState());
+    assertEquals("JDBC_ERROR",Main.diagnosticCode(error));
+    assertEquals("JDBC_TIMEOUT",Main.diagnosticCode(new SQLTimeoutException()));
+  }
   @Test void metadataOnlyCollisionDoesNotOverwriteEarlierRun() throws Exception {
     assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
     Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
@@ -268,6 +314,9 @@ class MainTest {
     JsonNode failed=Main.JSON.readTree(out.toByteArray());
     JsonNode failedStatus=Main.JSON.readTree(Files.readAllBytes(Paths.get(failed.path("status").asText())));
     assertFalse(failedStatus.path("resultComplete").asBoolean());
+    assertEquals("JDBC_ERROR",failedStatus.path("diagnosticCode").asText());
+    assertEquals("MKR01",failedStatus.path("sqlState").asText());
+    assertEquals("metadata",failedStatus.path("phase").asText());
     assertEquals(2,Main.JSON.readTree(Files.readAllBytes(Paths.get(failed.path("metadata").asText()))).path("columns").size());
   }
   @Test void metadataMustAlsoBeIgnored() throws Exception {
@@ -301,7 +350,7 @@ class MainTest {
   @Test void reportsReleaseVersion() throws Exception {
     ByteArrayOutputStream output=new ByteArrayOutputStream();
     assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
-    assertEquals("0.4.1",output.toString("UTF-8").trim());
+    assertEquals("0.4.2",output.toString("UTF-8").trim());
   }
 
 }
