@@ -46,11 +46,17 @@ public final class Main {
             "",
             "CONNECTION",
             "  --config FILE is a JSON object with required url, driverClass, driverJar fields and",
-            "  optional user and passwordEnv fields. passwordEnv names the environment variable holding",
+            "  optional id, displayName, description, user, and passwordEnv fields. id is a stable",
+            "  connection identifier; displayName is the human-readable name; description gives its",
+            "  purpose or usage notes. The metadata fields are not used to select the config; --config",
+            "  selects it by file path. passwordEnv names the environment variable holding",
             "  the password; a password field is not accepted. Supply the JDBC driver JAR separately.",
             "  Relative input, config, and driverJar paths resolve from the current working directory.",
             "  Example Oracle config (replace the URL and JAR path for your database/driver):",
             "    {",
+            "      \"id\": \"sv001\",",
+            "      \"displayName\": \"社内検証DB\",",
+            "      \"description\": \"受注データの動作確認用。読み取り専用。\",",
             "      \"url\": \"jdbc:oracle:thin:@//localhost:1521/ORCLPDB1\",",
             "      \"driverClass\": \"oracle.jdbc.OracleDriver\",",
             "      \"driverJar\": \"/path/to/ojdbc11.jar\",",
@@ -78,17 +84,20 @@ public final class Main {
             "    -rows.jsonl    one JSON object per row, keyed by result column label",
             "    -status.json   execution status",
             "    -metadata.json ordered result-column metadata, when a result set opens",
-            "  Before saving, the CLI checks all four candidate paths with Git: each must be ignored",
+            "    -connection.json configured id, displayName, and description, when present",
+            "  Before saving, the CLI checks every candidate path with Git: each must be ignored",
             "  and untracked. To inspect a candidate yourself, run both commands (replace DATE/NNNNN):",
             "    git -C DIR check-ignore -v -- workplace/DATE/miku-rdb-query/miku-rdb-query-DATE-NNNNN.json",
             "    git -C DIR ls-files --error-unmatch -- workplace/DATE/miku-rdb-query/miku-rdb-query-DATE-NNNNN.json",
             "  The first must match an ignore rule; the second must exit nonzero (the path is untracked).",
-            "  Repeat for -rows.jsonl, -status.json, and -metadata.json. The CLI checks these exact",
+            "  Repeat for -rows.jsonl, -status.json, -metadata.json, and -connection.json when",
+            "  connection metadata is configured. The CLI checks these exact",
             "  paths itself and rejects the run if any path is not ignored/untracked; it skips a",
             "  sequence if any run file already exists.",
             "  After the request path is reserved and status.json is written, stdout returns a JSON",
             "  object with absolute input and status paths, plus rows if that file was created and",
-            "  metadata if metadata was written. input is the saved request copy, not the --input source.",
+            "  metadata if metadata was written and connection if a connection metadata file was saved.",
+            "  input is the saved request copy, not the --input source.",
             "  Failures before reservation produce no path JSON;",
             "  failure to write status prints \"Cannot write status\" to stderr and returns 6 without",
             "  path JSON. Other failures print a brief status to stderr. stdout contains no row values.",
@@ -134,9 +143,9 @@ public final class Main {
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(HELP); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.3.0"); return 0; }
-        Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null;
-        boolean metadataWritten = false;
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.3.1"); return 0; }
+        Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, connectionPath = null;
+        boolean metadataWritten = false, connectionWritten = false;
         ObjectNode status = JSON.createObjectNode();
         int rows = 0; long bytes = 0;
         try {
@@ -160,22 +169,25 @@ public final class Main {
             }
             if (connection == null || !connection.isObject())
                 throw new IllegalArgumentException("Invalid connection settings");
-            rejectUnknown(connection, "url", "driverClass", "driverJar", "user", "passwordEnv");
+            rejectUnknown(connection, "id", "displayName", "description", "url", "driverClass", "driverJar", "user", "passwordEnv");
             for (String field : Arrays.asList("url", "driverClass", "driverJar")) {
                 if (!connection.path(field).isTextual() || connection.path(field).asText().trim().isEmpty())
                     throw new IllegalArgumentException("Missing connection settings");
             }
-            for (String field : Arrays.asList("user", "passwordEnv")) {
+            for (String field : Arrays.asList("id", "displayName", "description", "user", "passwordEnv")) {
                 if (connection.has(field) && (!connection.path(field).isTextual() || connection.path(field).asText().trim().isEmpty()))
                     throw new IllegalArgumentException("Invalid connection settings");
             }
+            ObjectNode connectionInfo = JSON.createObjectNode();
+            for (String field : Arrays.asList("id", "displayName", "description"))
+                if (connection.has(field)) connectionInfo.set(field, connection.get(field));
             String date=LocalDate.now(ZoneId.of("Asia/Tokyo")).format(DateTimeFormatter.BASIC_ISO_DATE);
             Path dir=root.resolve("workplace").resolve(date).resolve("miku-rdb-query");
             String prefix="miku-rdb-query-"+date+"-";
             for (int number=1; number<=99999; number++) {
                 String stem=prefix+String.format(Locale.ROOT,"%05d",number);
                 Path candidate=dir.resolve(stem+".json");
-                if (!ignoredAndUntracked(root, candidate) || !ignoredAndUntracked(root, dir.resolve(stem+"-rows.jsonl")) || !ignoredAndUntracked(root,dir.resolve(stem+"-status.json")) || !ignoredAndUntracked(root,dir.resolve(stem+"-metadata.json")))
+                if (!ignoredAndUntracked(root, candidate) || !ignoredAndUntracked(root, dir.resolve(stem+"-rows.jsonl")) || !ignoredAndUntracked(root,dir.resolve(stem+"-status.json")) || !ignoredAndUntracked(root,dir.resolve(stem+"-metadata.json")) || (!connectionInfo.isEmpty() && !ignoredAndUntracked(root,dir.resolve(stem+"-connection.json"))))
                     throw new IllegalArgumentException("Output paths must be Git-ignored and untracked");
                 Files.createDirectories(dir);
                 boolean occupied=false;
@@ -188,6 +200,11 @@ public final class Main {
             String stem=inputPath.getFileName().toString().replaceFirst("\\.json$","");
             rowsPath=dir.resolve(stem+"-rows.jsonl"); statusPath=dir.resolve(stem+"-status.json");
             metadataPath=dir.resolve(stem+"-metadata.json");
+            if (!connectionInfo.isEmpty()) {
+                connectionPath=dir.resolve(stem+"-connection.json");
+                Files.write(connectionPath,JSON.writeValueAsBytes(connectionInfo),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+                connectionWritten=true;
+            }
             status.put("schemaVersion",1); status.put("queryId",stem);
             URL url=Paths.get(connection.path("driverJar").asText()).toAbsolutePath().toUri().toURL();
             try (URLClassLoader loader=new URLClassLoader(new URL[]{url},Main.class.getClassLoader())) {
@@ -240,6 +257,7 @@ public final class Main {
                 ObjectNode result=JSON.createObjectNode(); result.put("input",inputPath.toString()); result.put("status",statusPath.toString());
                 if(rowsPath!=null && Files.exists(rowsPath)) result.put("rows",rowsPath.toString());
                 if(metadataWritten) result.put("metadata",metadataPath.toString());
+                if(connectionWritten) result.put("connection",connectionPath.toString());
                 stdout.println(JSON.writeValueAsString(result));
             } catch(IOException ex) { stderr.println("Cannot write status"); return 6; }
         }
