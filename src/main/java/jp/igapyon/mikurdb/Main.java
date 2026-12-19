@@ -110,13 +110,26 @@ public final class Main {
             "  Check status.json before using rows. It includes status, resultComplete, rowsEmitted,",
             "  and bytesEmitted. Use rows only when resultComplete is true; errors or output limits can",
             "  leave a partial rows file. row_limit and byte_limit set resultComplete=false.",
-            "  metadata.json contains schemaVersion, queryId, and an ordered columns array with index,",
-            "  columnLabel, columnName, columnType, columnTypeName, precision, scale, nullable.",
-            "  Each column is one JSON line. It is saved before row fetching, so it does not prove completion.",
-            "  database-metadata.json uses DatabaseMetaData.getColumns fields, one line per result column.",
-            "  Columns are matched only when the driver reports catalog/schema/table/column names.",
-            "  Unresolved or ambiguous sources are marked in sourceStatus. Oracle requests enable",
-            "  remarksReporting, which can be slower.",
+            "  Successful status phase is complete. Failure phase is the last reached stage: connect,",
+            "  prepare, execute, metadata, or fetch. Errors add diagnosticCode; JDBC errors also add",
+            "  sqlState (possibly null) and vendorCode. Codes: JDBC_TIMEOUT, JDBC_ERROR,",
+            "  INVALID_REQUEST, INTERNAL_ERROR. SQLState MKR01 means duplicate labels, MKR02 means",
+            "  unsupported Oracle time-zone type, and MKR03 means unsupported JDBC result type.",
+            "  Other SQLState/vendorCode values come from the driver. Raw exception text is omitted.",
+            "  metadata.json has schemaVersion 2, queryId, and columns with index, columnLabel,",
+            "  columnName, catalogName, schemaName, tableName, columnType, columnTypeName, precision,",
+            "  scale, nullable. These names correspond to ResultSetMetaData getters. Each column is",
+            "  one compact JSON object per line; the outer JSON object is multi-line.",
+            "  It is saved before fetching rows, so it does not prove completion.",
+            "  database-metadata.json has schemaVersion 1 and uses DatabaseMetaData.getColumns fields:",
+            "  tableCatalog, tableSchema, tableName, columnName, dataType, typeName, columnSize,",
+            "  decimalDigits, nullable, remarks, columnDef, ordinalPosition, isAutoIncrement,",
+            "  isGeneratedColumn, resultColumnIndex, sourceStatus. sourceStatus is matched, not_found,",
+            "  ambiguous, or unavailable. Only matched entries include source fields. Oracle requests",
+            "  enable remarksReporting, which can be slower. Complete examples are in README.md.",
+            "  Example result column lines:",
+            "    {\"index\":1,\"columnLabel\":\"ORDER_ID\",\"columnName\":\"ORDER_ID\",\"catalogName\":null,\"schemaName\":\"SALES\",\"tableName\":\"ORDERS\",\"columnType\":4,\"columnTypeName\":\"INTEGER\",\"precision\":32,\"scale\":0,\"nullable\":\"no\"}",
+            "    {\"resultColumnIndex\":1,\"tableCatalog\":null,\"tableSchema\":\"SALES\",\"tableName\":\"ORDERS\",\"columnName\":\"ORDER_ID\",\"dataType\":4,\"typeName\":\"INTEGER\",\"columnSize\":32,\"decimalDigits\":0,\"nullable\":\"no\",\"remarks\":null,\"columnDef\":null,\"ordinalPosition\":1,\"isAutoIncrement\":\"NO\",\"isGeneratedColumn\":\"NO\",\"sourceStatus\":\"matched\"}",
             "  Character values become JSON strings; integer and finite floating-point values become",
             "  numbers; booleans become booleans; SQL NULL becomes null; DECIMAL and NUMERIC become",
             "  strings; DATE, TIME, and TIMESTAMP become strings. Duplicate column labels, unsupported",
@@ -125,7 +138,8 @@ public final class Main {
             "  a live Oracle database.",
             "",
             "DEFAULT LIMITS",
-            "  Input: 1 MiB. JDBC query timeout: 180 seconds. Result: 10,000 rows and 64 MiB of UTF-8",
+            "  Input: 1 MiB. Unsupported types are rejected before fetching, including for zero rows.",
+            "  JDBC query timeout: 180 seconds. Result: 10,000 rows and 64 MiB of UTF-8",
             "  JSONL, including line breaks. A row is written whole or omitted. The JDBC driver controls",
             "  timeout and cancellation behavior.",
             "",
@@ -143,6 +157,11 @@ public final class Main {
             "  A rejected status means a rejection after reservation (for example, passwordEnv names an",
             "  unset variable). Invalid arguments/request/config/output path can fail before reservation,",
             "  so no status file or stdout path JSON is available; use the exit code and stderr message.",
+            "  Example status: {\"schemaVersion\":1,\"queryId\":\"...\",\"phase\":\"complete\",",
+            "    \"status\":\"success\",\"resultComplete\":true,\"rowsEmitted\":2,\"bytesEmitted\":68}.",
+            "  Example post-reservation failure adds diagnosticCode/sqlState/vendorCode, sets",
+            "  resultComplete=false, and still prints path JSON if status.json was written.",
+            "  See README.md for complete stdout, JSONL, metadata, connection, and error examples.",
             "",
             "REFERENCES",
             "  README.md: Query, Result-column metadata, Limits and safety."));
@@ -150,7 +169,7 @@ public final class Main {
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(HELP); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.1"); return 0; }
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.2"); return 0; }
         Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, databaseMetadataPath = null, connectionPath = null;
         boolean metadataWritten = false, databaseMetadataWritten = false, connectionWritten = false;
         ObjectNode status = JSON.createObjectNode();
@@ -218,12 +237,13 @@ public final class Main {
             rowsPath=dir.resolve(stem+"-rows.jsonl"); statusPath=dir.resolve(stem+"-status.json");
             metadataPath=dir.resolve(stem+"-metadata.json");
             if (databaseMetadataRequested) databaseMetadataPath=dir.resolve(stem+"-database-metadata.json");
+            status.put("schemaVersion",1); status.put("queryId",stem);
+            status.put("phase", "connect");
             if (!connectionInfo.isEmpty()) {
                 connectionPath=dir.resolve(stem+"-connection.json");
                 Files.write(connectionPath,JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(connectionInfo),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                 connectionWritten=true;
             }
-            status.put("schemaVersion",1); status.put("queryId",stem);
             URL url=Paths.get(connection.path("driverJar").asText()).toAbsolutePath().toUri().toURL();
             try (URLClassLoader loader=new URLClassLoader(new URL[]{url},Main.class.getClassLoader())) {
                 Driver driver=(Driver)Class.forName(connection.path("driverClass").asText(),true,loader).getDeclaredConstructor().newInstance();
@@ -239,11 +259,15 @@ public final class Main {
                 try (Connection db=driver.connect(connection.path("url").asText(),properties)) {
                     if(db==null) throw new SQLException("Driver does not accept connection URL");
                     boolean oracle = db.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT).contains("oracle");
+                    status.put("phase", "prepare");
                     try (PreparedStatement ps=db.prepareStatement(request.path("sql").asText())) {
                         ps.setQueryTimeout(180);
                         int index=1; for(JsonNode p:request.path("parameters")) bind(ps,index++,p);
+                        status.put("phase", "execute");
                         try (ResultSet rs=ps.executeQuery(); OutputStream out=Files.newOutputStream(rowsPath,StandardOpenOption.CREATE_NEW)) {
+                            status.put("phase", "metadata");
                             ResultSetMetaData md=rs.getMetaData();
+                            validateResultMetadata(md, oracle);
                             Files.write(metadataPath, formatColumnMetadata(columnMetadata(md,stem)),
                                     StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                             metadataWritten = true;
@@ -253,9 +277,11 @@ public final class Main {
                                         StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                                 databaseMetadataWritten = true;
                             }
-                            Set<String> labels=new HashSet<>();
-                            for(int i=1;i<=md.getColumnCount();i++) if(!labels.add(md.getColumnLabel(i))) throw new SQLException("Duplicate column label");
+                            Set<String> labels = new HashSet<>();
+                            for (int i = 1; i <= md.getColumnCount(); i++)
+                                if (!labels.add(md.getColumnLabel(i))) throw new SQLException("Duplicate column label", "MKR01");
                             String outcome="success";
+                            status.put("phase", "fetch");
                             while(rs.next()) {
                                 if(rows==MAX_ROWS) { outcome="row_limit"; break; }
                                 ObjectNode row=JSON.createObjectNode();
@@ -266,6 +292,7 @@ public final class Main {
                                 byte[] line=buffer.bytes();
                                 out.write(line); bytes+=line.length; rows++;
                             }
+                            status.put("phase", "complete");
                             status.put("status",outcome); status.put("resultComplete","success".equals(outcome));
                         }
                     }
@@ -274,6 +301,12 @@ public final class Main {
         } catch (Exception ex) {
             String outcome=ex instanceof SQLTimeoutException ? "timeout" : ex instanceof SQLException ? "sql_error" : ex instanceof IllegalArgumentException ? "rejected" : "internal_error";
             status.put("status",outcome); status.put("resultComplete",false);
+            status.put("diagnosticCode", diagnosticCode(ex));
+            if (ex instanceof SQLException) {
+                SQLException sqlException = (SQLException) ex;
+                putNullable(status, "sqlState", sqlException.getSQLState());
+                status.put("vendorCode", sqlException.getErrorCode());
+            }
             stderr.println("Query failed: "+outcome);
         }
         status.put("rowsEmitted",rows); status.put("bytesEmitted",bytes);
@@ -324,12 +357,44 @@ public final class Main {
         return result;
     }
 
+    static String diagnosticCode(Exception error) {
+        if (error instanceof SQLTimeoutException) return "JDBC_TIMEOUT";
+        if (error instanceof SQLException) return "JDBC_ERROR";
+        if (error instanceof IllegalArgumentException) return "INVALID_REQUEST";
+        return "INTERNAL_ERROR";
+    }
+
+    static void validateResultMetadata(ResultSetMetaData metadata, boolean oracle) throws SQLException {
+        for (int index = 1; index <= metadata.getColumnCount(); index++) {
+            int type = metadata.getColumnType(index);
+            String typeName = metadata.getColumnTypeName(index);
+            if (oracle && typeName != null && typeName.toUpperCase(Locale.ROOT).contains("TIME ZONE"))
+                throw new SQLException("Unsupported time-zone column", "MKR02");
+            if (!isSupportedColumnType(type)) throw new SQLException("Unsupported JDBC column type", "MKR03");
+        }
+    }
+
+    static boolean isSupportedColumnType(int type) {
+        switch (type) {
+            case Types.CHAR: case Types.VARCHAR: case Types.LONGVARCHAR:
+            case Types.NCHAR: case Types.NVARCHAR: case Types.LONGNVARCHAR:
+            case Types.TINYINT: case Types.SMALLINT: case Types.INTEGER: case Types.BIGINT:
+            case Types.NUMERIC: case Types.DECIMAL: case Types.REAL: case Types.FLOAT: case Types.DOUBLE:
+            case Types.BIT: case Types.BOOLEAN: case Types.DATE: case Types.TIME: case Types.TIMESTAMP:
+            case Types.NULL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     static ObjectNode databaseColumnMetadata(DatabaseMetaData database, ResultSetMetaData resultSet, String queryId) throws SQLException {
         ObjectNode result = JSON.createObjectNode();
         result.put("schemaVersion", 1);
         result.put("queryId", queryId);
         ArrayNode columns = result.putArray("columns");
         String escape;
+        Map<String,List<ObjectNode>> metadataCache = new HashMap<>();
         try { escape = database.getSearchStringEscape(); }
         catch (SQLException ex) { escape = null; }
         for (int index = 1; index <= resultSet.getColumnCount(); index++) {
@@ -344,19 +409,33 @@ public final class Main {
                     column.put("sourceStatus", "unavailable");
                     continue;
                 }
+                String tableKey = String.valueOf(catalog) + "\u0000" + String.valueOf(schema) + "\u0000" + table;
+                List<ObjectNode> tableColumns = metadataCache.get(tableKey);
+                if (tableColumns == null) {
+                    tableColumns = new ArrayList<>();
+                    try (ResultSet source = database.getColumns(emptyToNull(catalog), emptyToNull(schema),
+                            escapeMetadataPattern(table, escape), "%")) {
+                        while (source.next()) {
+                            ObjectNode sourceColumn = databaseColumn(source);
+                            sourceColumn.put("_matchCatalog", source.getString("TABLE_CAT"));
+                            sourceColumn.put("_matchSchema", source.getString("TABLE_SCHEM"));
+                            sourceColumn.put("_matchTable", source.getString("TABLE_NAME"));
+                            tableColumns.add(sourceColumn);
+                        }
+                    }
+                    metadataCache.put(tableKey, tableColumns);
+                }
                 ObjectNode match = null;
                 int matches = 0;
-                try (ResultSet source = database.getColumns(emptyToNull(catalog), emptyToNull(schema),
-                        escapeMetadataPattern(table, escape), escapeMetadataPattern(name, escape))) {
-                    while (source.next()) {
-                        String sourceCatalog = source.getString("TABLE_CAT");
-                        String sourceSchema = source.getString("TABLE_SCHEM");
-                        if (!table.equals(source.getString("TABLE_NAME")) || !name.equals(source.getString("COLUMN_NAME"))) continue;
-                        if (catalog != null && !catalog.isEmpty() && !catalog.equals(sourceCatalog)) continue;
-                        if (schema != null && !schema.isEmpty() && !schema.equals(sourceSchema)) continue;
-                        match = databaseColumn(source);
-                        matches++;
-                    }
+                for (ObjectNode sourceColumn : tableColumns) {
+                    if (!table.equals(sourceColumn.path("_matchTable").asText()) || !name.equals(sourceColumn.path("columnName").asText())) continue;
+                    String sourceCatalog = sourceColumn.path("_matchCatalog").asText(null);
+                    String sourceSchema = sourceColumn.path("_matchSchema").asText(null);
+                    if (catalog != null && !catalog.isEmpty() && !catalog.equals(sourceCatalog)) continue;
+                    if (schema != null && !schema.isEmpty() && !schema.equals(sourceSchema)) continue;
+                    match = sourceColumn.deepCopy();
+                    match.remove(Arrays.asList("_matchCatalog", "_matchSchema", "_matchTable"));
+                    matches++;
                 }
                 if (matches == 1) {
                     column.setAll(match);
