@@ -150,7 +150,7 @@ public final class Main {
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(HELP); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.0"); return 0; }
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.1"); return 0; }
         Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, databaseMetadataPath = null, connectionPath = null;
         boolean metadataWritten = false, databaseMetadataWritten = false, connectionWritten = false;
         ObjectNode status = JSON.createObjectNode();

@@ -85,7 +85,7 @@ class MainTest {
     String contents=new String(Files.readAllBytes(metadataPath),StandardCharsets.UTF_8);
     JsonNode metadata=Main.JSON.readTree(contents);
     assertEquals(2,metadata.path("columns").size());
-    assertEquals(result.path("input").asText().replaceFirst("\\.json$",""),metadata.path("queryId").asText());
+    assertEquals(Paths.get(result.path("input").asText()).getFileName().toString().replaceFirst("\\.json$",""),metadata.path("queryId").asText());
     assertEquals(2L,Files.readAllLines(metadataPath,StandardCharsets.UTF_8).stream().filter(line->line.startsWith("    {")).count());
     assertEquals("matched",metadata.path("columns").get(0).path("sourceStatus").asText());
     assertEquals("ID",metadata.path("columns").get(0).path("columnName").asText());
@@ -231,7 +231,8 @@ class MainTest {
     ResultSetMetaData md=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
       switch(method.getName()) {
         case "getColumnCount": return 1;
-        case "getColumnLabel": return "A";
+        case "getColumnLabel": case "getColumnName": return "A";
+        case "getCatalogName": case "getSchemaName": case "getTableName": return "";
         case "getColumnType": return Types.NUMERIC;
         case "getColumnTypeName": return "NUMBER";
         case "getPrecision": case "getScale": throw new SQLFeatureNotSupportedException();
@@ -300,7 +301,7 @@ class MainTest {
   @Test void reportsReleaseVersion() throws Exception {
     ByteArrayOutputStream output=new ByteArrayOutputStream();
     assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
-    assertEquals("0.4.0",output.toString("UTF-8").trim());
+    assertEquals("0.4.1",output.toString("UTF-8").trim());
   }
 
 }
