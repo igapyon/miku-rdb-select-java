@@ -11,13 +11,16 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.3.0.jar --help
+java -jar target/miku-rdb-select-0.3.1.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
 
 ```json
 {
+  "id": "sv001",
+  "displayName": "社内検証DB",
+  "description": "受注データの動作確認用。読み取り専用。",
   "url": "jdbc:oracle:thin:@//localhost:1521/service",
   "driverClass": "oracle.jdbc.OracleDriver",
   "driverJar": "/path/to/ojdbc.jar",
@@ -26,6 +29,8 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 }
 ```
 
+`id` is a stable identifier for the connection, `displayName` is its human-readable name, and `description` can explain its purpose or usage notes. These three fields are optional metadata; the CLI currently selects the configuration by file path and does not use the metadata to connect.
+
 `passwordEnv` names an environment variable. It is optional for drivers that do not require a password. Use a dedicated database account with read-only privileges restricted to approved objects. Review function execution privileges too.
 
 ## Query
@@ -33,7 +38,7 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 Pass one UTF-8 JSON request through standard input or supply a file path via `--input`.
 
 ```sh
-java -jar target/miku-rdb-select-0.3.0.jar query \
+java -jar target/miku-rdb-select-0.3.1.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
@@ -43,11 +48,11 @@ JSON
 
 Supported parameter types are `INTEGER`, `BIGINT`, `DECIMAL`, `VARCHAR`, `DATE`, and `TIMESTAMP`. Supply decimals as strings and use a typed `null` for SQL NULL. Dates use `YYYY-MM-DD`; timestamps use a local date and time such as `2026-12-19T12:30:00`. Duplicate result labels and unsupported result types are rejected. Oracle DATE results are retrieved with their time component, and TIMESTAMP results use the standard JDBC timestamp getter. Oracle-specific time-zone types and LOBs are not supported yet. Oracle JDBC behavior remains unverified against an actual database.
 
-Each invocation uses a new date and sequence under `workplace/YYYYMMDD/miku-rdb-query/`. The input and output paths must be ignored and untracked in the target Git repository. Before putting sensitive data in any query, confirm the target repository's exclusion rules. Standard output returns a JSON object with absolute paths to the saved input, status and, when present, rows and metadata. Read the status before using rows. A missing status means completion is unknown.
+Each invocation uses a new date and sequence under `workplace/YYYYMMDD/miku-rdb-query/`. The input and output paths must be ignored and untracked in the target Git repository. Before putting sensitive data in any query, confirm the target repository's exclusion rules. Standard output returns a JSON object with absolute paths to the saved input, status and, when present, rows, metadata, and connection metadata. Read the status before using rows. A missing status means completion is unknown.
 
 Result columns use JDBC type-specific getters. Character values become JSON strings, integer values and finite floating-point values become JSON numbers, booleans become JSON booleans, and SQL NULL becomes JSON null. DECIMAL and NUMERIC values are strings to preserve decimal precision. DATE, TIME and TIMESTAMP values are strings. Unsupported JDBC types, including LOBs, binary values and time-zone-aware columns, are rejected. Non-finite floating-point values are rejected.
 
-`rows.jsonl` contains one object per row and no diagnostic output. The actual filenames use the input stem followed by `-rows.jsonl`, `-status.json`, and `-metadata.json`. `resultComplete` applies to the submitted SQL including any SQL row limit.
+`rows.jsonl` contains one object per row and no diagnostic output. The actual filenames use the input stem followed by `-rows.jsonl`, `-status.json`, and `-metadata.json`. When the connection config contains any of `id`, `displayName`, or `description`, the CLI also saves those fields in `-connection.json` and returns its absolute path as `connection` in the standard-output JSON object. This snapshot does not contain JDBC URLs, usernames, or credentials. `resultComplete` applies to the submitted SQL including any SQL row limit.
 
 ## Result-column metadata
 
