@@ -1,0 +1,260 @@
+package jp.igapyon.mikurdb;
+
+import static org.junit.jupiter.api.Assertions.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.sql.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class MainTest {
+  @TempDir Path root;
+  @Test void queryWritesRowsAndCompleteStatus() throws Exception {
+    Process git = new ProcessBuilder("git","init","-q",root.toString()).start();
+    assertEquals(0,git.waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    String url="jdbc:h2:file:"+root.resolve("db").toString();
+    try(Connection c=DriverManager.getConnection(url,"sa",""); Statement s=c.createStatement()){
+      s.execute("CREATE TABLE orders (id INT, customer INT)");
+      s.execute("INSERT INTO orders VALUES (1,42), (2,99)");
+    }
+    Path config=root.resolve("connection.json");
+    String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+    com.fasterxml.jackson.databind.node.ObjectNode cfg=Main.JSON.createObjectNode();
+    com.fasterxml.jackson.databind.node.ObjectNode conn=cfg;
+    conn.put("url",url+";ACCESS_MODE_DATA=r"); conn.put("driverClass","org.h2.Driver");conn.put("driverJar",jar);conn.put("user","sa");
+    Files.write(config,Main.JSON.writeValueAsBytes(cfg));
+    String request="{\"sql\":\"SELECT id FROM orders WHERE customer = ?\",\"parameters\":[{\"type\":\"INTEGER\",\"value\":42}]}";
+    ByteArrayOutputStream out=new ByteArrayOutputStream(),err=new ByteArrayOutputStream();
+    int code=Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(request.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(err));
+    assertEquals(0,code,err.toString("UTF-8"));
+    JsonNode result=Main.JSON.readTree(out.toByteArray());
+    JsonNode status=Main.JSON.readTree(Files.readAllBytes(Paths.get(result.path("status").asText())));
+    assertTrue(status.path("resultComplete").asBoolean());assertEquals(1,status.path("rowsEmitted").asInt());
+    assertEquals(1,Main.JSON.readTree(Files.readAllBytes(Paths.get(result.path("rows").asText()))).path("ID").asInt());
+    JsonNode metadata=Main.JSON.readTree(Files.readAllBytes(Paths.get(result.path("metadata").asText())));
+    assertEquals(1,metadata.path("schemaVersion").asInt());
+    assertEquals(status.path("queryId"),metadata.path("queryId"));
+    JsonNode column=metadata.path("columns").get(0);
+    assertEquals(1,column.path("index").asInt());
+    assertEquals("ID",column.path("label").asText());
+    assertEquals(Types.INTEGER,column.path("jdbcType").asInt());
+    assertEquals("INTEGER",column.path("typeName").asText());
+    assertTrue(column.has("precision"));assertTrue(column.has("scale"));
+    assertTrue(java.util.Arrays.asList("yes","no","unknown").contains(column.path("nullable").asText()));
+    out.reset();
+    String empty="{\"sql\":\"SELECT id FROM orders WHERE customer = -1\",\"parameters\":[]}";
+    assertEquals(0,Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(empty.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(err)));
+    JsonNode emptyResult=Main.JSON.readTree(out.toByteArray());
+    JsonNode emptyStatus=Main.JSON.readTree(Files.readAllBytes(Paths.get(emptyResult.path("status").asText())));
+    assertEquals(0,emptyStatus.path("rowsEmitted").asInt());
+    assertEquals("ID",Main.JSON.readTree(Files.readAllBytes(Paths.get(emptyResult.path("metadata").asText()))).path("columns").get(0).path("label").asText());
+  }
+  @Test void rejectsWhenOutputIsNotIgnored() throws Exception {
+    Process git=new ProcessBuilder("git","init","-q",root.toString()).start();assertEquals(0,git.waitFor());
+    Path config=root.resolve("config.json");
+    Files.write(config,"{\"url\":\"x\",\"driverClass\":\"x\",\"driverJar\":\"x\"}".getBytes(StandardCharsets.UTF_8));
+    String request="{\"sql\":\"SELECT 1\",\"parameters\":[]}";
+    assertEquals(2,Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(request.getBytes(StandardCharsets.UTF_8)),new PrintStream(new ByteArrayOutputStream()),new PrintStream(new ByteArrayOutputStream())));
+  }
+
+  @Test void enforcesRowLimitAndUsesNewSequence() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+    com.fasterxml.jackson.databind.node.ObjectNode cfg=Main.JSON.createObjectNode();
+    com.fasterxml.jackson.databind.node.ObjectNode conn=cfg;
+    conn.put("url","jdbc:h2:mem:limit");conn.put("driverClass","org.h2.Driver");conn.put("driverJar",jar);
+    Path config=root.resolve("config.json");Files.write(config,Main.JSON.writeValueAsBytes(cfg));
+    String[] args={"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"};
+    String request="{\"sql\":\"SELECT X FROM SYSTEM_RANGE(1, 10001)\",\"parameters\":[]}";
+    ByteArrayOutputStream out=new ByteArrayOutputStream();
+    assertEquals(3,Main.run(args,new ByteArrayInputStream(request.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(new ByteArrayOutputStream())));
+    JsonNode first=Main.JSON.readTree(out.toByteArray());
+    JsonNode status=Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("status").asText())));
+    assertEquals("row_limit",status.path("status").asText());
+    assertEquals("X",Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("metadata").asText()))).path("columns").get(0).path("label").asText());
+    assertEquals(10000,status.path("rowsEmitted").asInt());
+    assertFalse(status.path("resultComplete").asBoolean());
+    out.reset();
+    assertEquals(0,Main.run(args,new ByteArrayInputStream("{\"sql\":\"SELECT 1\",\"parameters\":[]}".getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(new ByteArrayOutputStream())));
+    JsonNode second=Main.JSON.readTree(out.toByteArray());
+    assertNotEquals(first.path("input").asText(),second.path("input").asText());
+    assertTrue(second.path("input").asText().endsWith("-00002.json"));
+    out.reset();
+    String exact="{\"sql\":\"SELECT X FROM SYSTEM_RANGE(1, 10000)\",\"parameters\":[]}";
+    assertEquals(0,Main.run(args,new ByteArrayInputStream(exact.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(new ByteArrayOutputStream())));
+    JsonNode exactResult=Main.JSON.readTree(out.toByteArray());
+    JsonNode exactStatus=Main.JSON.readTree(Files.readAllBytes(Paths.get(exactResult.path("status").asText())));
+    assertTrue(exactStatus.path("resultComplete").asBoolean());
+    assertEquals(10000,exactStatus.path("rowsEmitted").asInt());
+  }
+
+  @Test void boundedBufferCountsEncodedBytes() throws Exception {
+    Main.LimitedBuffer buffer=new Main.LimitedBuffer(6);
+    buffer.write("あ".getBytes(StandardCharsets.UTF_8));
+    buffer.write("い".getBytes(StandardCharsets.UTF_8));
+    assertThrows(Main.OutputLimit.class,()->buffer.write('x'));
+    assertEquals(6,buffer.bytes().length);
+    Main.LimitedBuffer small=new Main.LimitedBuffer(8);
+    assertThrows(Main.OutputLimit.class,()->Main.JSON.writeValue(small,Main.JSON.createObjectNode().put("key","abcdef")));
+  }
+
+  @Test void concurrentQueriesReserveDistinctNames() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+    com.fasterxml.jackson.databind.node.ObjectNode cfg=Main.JSON.createObjectNode();
+    com.fasterxml.jackson.databind.node.ObjectNode conn=cfg;
+    conn.put("url","jdbc:h2:mem:concurrent");conn.put("driverClass","org.h2.Driver");conn.put("driverJar",jar);
+    Path config=root.resolve("config.json");Files.write(config,Main.JSON.writeValueAsBytes(cfg));
+    String[] args={"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"};
+    java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(4);
+    java.util.List<java.util.concurrent.Future<String>> tasks=new java.util.ArrayList<>();
+    try {
+      for(int i=0;i<4;i++) tasks.add(pool.submit(()->{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        int exit=Main.run(args,new ByteArrayInputStream("{\"sql\":\"SELECT 1\",\"parameters\":[]}".getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(new ByteArrayOutputStream()));
+        assertEquals(0,exit);
+        return Main.JSON.readTree(out.toByteArray()).path("input").asText();
+      }));
+      java.util.Set<String> names=new java.util.HashSet<>();
+      for(java.util.concurrent.Future<String> task:tasks)names.add(task.get());
+      assertEquals(4,names.size());
+    } finally { pool.shutdownNow(); }
+  }
+
+  @Test void timestampUsesStandardJdbcGetterAndOracleDatePreservesTime() throws Exception {
+    Timestamp timestamp=Timestamp.valueOf("2026-12-19 14:25:30.123");
+    ResultSet rs=(ResultSet)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSet.class},(proxy,method,args)-> {
+      if(method.getName().equals("getTimestamp")) return timestamp;
+      if(method.getName().equals("getObject")) throw new AssertionError("Unexpected getObject");
+      throw new UnsupportedOperationException(method.getName());
+    });
+    ResultSetMetaData metadata=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
+      if(method.getName().equals("getColumnType")) return Types.TIMESTAMP;
+      if(method.getName().equals("getColumnTypeName")) return "TIMESTAMP";
+      throw new UnsupportedOperationException(method.getName());
+    });
+    assertEquals(timestamp,Main.readColumn(rs,metadata,1,true));
+    ResultSetMetaData zonedMetadata=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
+      if(method.getName().equals("getColumnType")) return Types.TIMESTAMP;
+      if(method.getName().equals("getColumnTypeName")) return "TIMESTAMP WITH TIME ZONE";
+      throw new UnsupportedOperationException(method.getName());
+    });
+    assertThrows(SQLException.class,()->Main.readColumn(rs,zonedMetadata,1,true));
+    ResultSetMetaData dateMetadata=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
+      if(method.getName().equals("getColumnType")) return Types.DATE;
+      if(method.getName().equals("getColumnTypeName")) return "DATE";
+      throw new UnsupportedOperationException(method.getName());
+    });
+    assertEquals(timestamp,Main.readColumn(rs,dateMetadata,1,true));
+    com.fasterxml.jackson.databind.node.ObjectNode row=Main.JSON.createObjectNode();
+    Main.putColumn(row,"date",Main.readColumn(rs,dateMetadata,1,true));
+    assertEquals("2026-12-19 14:25:30.123",row.path("date").asText());
+  }
+
+  @Test void jdbcTypesRetainNullPrecisionAndOutputRepresentation() throws Exception {
+    try(Connection db=DriverManager.getConnection("jdbc:h2:mem:typed");
+        Statement st=db.createStatement();
+        ResultSet rs=st.executeQuery("SELECT CAST('日本' AS VARCHAR) AS S, CAST(0 AS INTEGER) AS I, CAST(NULL AS INTEGER) AS NI, CAST(9223372036854775807 AS BIGINT) AS L, CAST(12345678901234567890.12345 AS DECIMAL(25,5)) AS D, CAST(NULL AS DECIMAL(25,5)) AS ND, CAST(FALSE AS BOOLEAN) AS B, CAST(NULL AS BOOLEAN) AS NB, CAST(1.25 AS REAL) AS F, CAST(2.5 AS DOUBLE) AS DBL, DATE '2026-12-19' AS DT, TIMESTAMP '2026-12-19 14:25:30' AS TS")) {
+      assertTrue(rs.next());
+      ResultSetMetaData md=rs.getMetaData();
+      com.fasterxml.jackson.databind.node.ObjectNode row=Main.JSON.createObjectNode();
+      for(int i=1;i<=md.getColumnCount();i++) Main.putColumn(row,md.getColumnLabel(i),Main.readColumn(rs,md,i,false));
+      assertEquals("日本",row.path("S").asText());
+      assertEquals(0,row.path("I").asInt());assertTrue(row.path("NI").isNull());
+      assertEquals(Long.MAX_VALUE,row.path("L").asLong());
+      assertEquals("12345678901234567890.12345",row.path("D").asText());
+      assertTrue(row.path("ND").isNull());assertFalse(row.path("B").asBoolean());assertTrue(row.path("NB").isNull());
+      assertEquals(1.25,row.path("F").asDouble(),0.00001);
+      assertEquals(2.5,row.path("DBL").asDouble(),0.00001);
+      assertEquals("2026-12-19",row.path("DT").asText());
+      assertTrue(row.path("TS").asText().startsWith("2026-12-19 14:25:30"));
+    }
+  }
+  @Test void unsupportedJdbcTypesAreRejectedWithoutRetrievingValues() throws Exception {
+    ResultSet rs=(ResultSet)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSet.class},(proxy,method,args)-> {
+      throw new AssertionError("Unexpected result retrieval: "+method.getName());
+    });
+    ResultSetMetaData md=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
+      if(method.getName().equals("getColumnType")) return Types.CLOB;
+      if(method.getName().equals("getColumnTypeName")) return "CLOB";
+      throw new UnsupportedOperationException(method.getName());
+    });
+    assertThrows(SQLException.class,()->Main.readColumn(rs,md,1,false));
+  }
+
+
+  @Test void unknownMetadataValuesArePreserved() throws Exception {
+    ResultSetMetaData md=(ResultSetMetaData)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{ResultSetMetaData.class},(proxy,method,args)-> {
+      switch(method.getName()) {
+        case "getColumnCount": return 1;
+        case "getColumnLabel": return "A";
+        case "getColumnType": return Types.NUMERIC;
+        case "getColumnTypeName": return "NUMBER";
+        case "getPrecision": case "getScale": throw new SQLFeatureNotSupportedException();
+        case "isNullable": return ResultSetMetaData.columnNullableUnknown;
+        default: throw new UnsupportedOperationException(method.getName());
+      }
+    });
+    JsonNode column=Main.columnMetadata(md,"query").path("columns").get(0);
+    assertTrue(column.path("precision").isNull());assertTrue(column.path("scale").isNull());
+    assertEquals("unknown",column.path("nullable").asText());
+  }
+  @Test void metadataOnlyCollisionDoesNotOverwriteEarlierRun() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    String date=java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE);
+    Path dir=root.resolve("workplace").resolve(date).resolve("miku-rdb-query"); Files.createDirectories(dir);
+    Path old=dir.resolve("miku-rdb-query-"+date+"-00001-metadata.json");
+    Files.write(old,"old".getBytes(StandardCharsets.UTF_8));
+    String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+    com.fasterxml.jackson.databind.node.ObjectNode cfg=Main.JSON.createObjectNode();
+    com.fasterxml.jackson.databind.node.ObjectNode conn=cfg;
+    conn.put("url","jdbc:h2:mem:metadata_collision");conn.put("driverClass","org.h2.Driver");conn.put("driverJar",jar);
+    Path config=root.resolve("config.json");Files.write(config,Main.JSON.writeValueAsBytes(cfg));
+    ByteArrayOutputStream out=new ByteArrayOutputStream();
+    int exit=Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream("{\"sql\":\"SELECT 1\",\"parameters\":[]}".getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(new ByteArrayOutputStream()));
+    assertEquals(0,exit);
+    assertTrue(Main.JSON.readTree(out.toByteArray()).path("metadata").asText().endsWith("-00002-metadata.json"));
+    assertEquals("old",new String(Files.readAllBytes(old),StandardCharsets.UTF_8));
+    out.reset();
+    String duplicate="{\"sql\":\"SELECT 1 AS X, 2 AS X\",\"parameters\":[]}";
+    exit=Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(duplicate.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(new ByteArrayOutputStream()));
+    assertEquals(5,exit);
+    JsonNode failed=Main.JSON.readTree(out.toByteArray());
+    JsonNode failedStatus=Main.JSON.readTree(Files.readAllBytes(Paths.get(failed.path("status").asText())));
+    assertFalse(failedStatus.path("resultComplete").asBoolean());
+    assertEquals(2,Main.JSON.readTree(Files.readAllBytes(Paths.get(failed.path("metadata").asText()))).path("columns").size());
+  }
+  @Test void metadataMustAlsoBeIgnored() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),("/workplace/**\n!/workplace/**/\n!/workplace/**/*-metadata.json\n").getBytes(StandardCharsets.UTF_8));
+    String date=java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE);
+    Path dir=root.resolve("workplace").resolve(date).resolve("miku-rdb-query");
+    assertTrue(Main.ignoredAndUntracked(root,dir.resolve("miku-rdb-query-"+date+"-00001.json")));
+    assertFalse(Main.ignoredAndUntracked(root,dir.resolve("miku-rdb-query-"+date+"-00001-metadata.json")));
+    Path config=root.resolve("config.json");
+    Files.write(config,"{\"url\":\"x\",\"driverClass\":\"x\",\"driverJar\":\"x\"}".getBytes(StandardCharsets.UTF_8));
+    int exit=Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream("{\"sql\":\"SELECT 1\",\"parameters\":[]}".getBytes(StandardCharsets.UTF_8)),new PrintStream(new ByteArrayOutputStream()),new PrintStream(new ByteArrayOutputStream()));
+    assertEquals(2,exit);
+    assertFalse(Files.exists(dir));
+  }
+
+
+  @Test void rejectsLegacyConnectionFlagAndNestedConfiguration() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    Path config=root.resolve("config.json");
+    Files.write(config,"{\"connections\":{\"test\":{\"url\":\"jdbc:h2:mem:test\",\"driverClass\":\"org.h2.Driver\",\"driverJar\":\"example.jar\"}}}".getBytes(StandardCharsets.UTF_8));
+    String query="{\"sql\":\"SELECT 1\",\"parameters\":[]}";
+    PrintStream out=new PrintStream(new ByteArrayOutputStream()), err=new PrintStream(new ByteArrayOutputStream());
+    assertEquals(2,Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(query.getBytes(StandardCharsets.UTF_8)),out,err));
+    assertEquals(2,Main.run(new String[]{"query","--project-root",root.toString(),"--connection","test","--config",config.toString(),"--input","-"},new ByteArrayInputStream(query.getBytes(StandardCharsets.UTF_8)),out,err));
+    assertFalse(Files.exists(root.resolve("workplace")));
+  }
+
+}

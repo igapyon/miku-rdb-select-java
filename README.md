@@ -1,0 +1,76 @@
+# miku-rdb-select-java
+
+A Java CLI for querying relational databases through JDBC. It writes the request, JSON Lines results, result-column metadata and completion status to a Git-ignored working directory.
+
+This is an early implementation. Oracle is the first intended production target and has not yet been verified. The automated integration test uses H2.
+
+## Build
+
+Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested on Java 17.
+
+```sh
+mvn test
+mvn package
+java -jar target/miku-rdb-select-0.1.0-SNAPSHOT.jar --help
+```
+
+The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
+
+```json
+{
+  "url": "jdbc:oracle:thin:@//localhost:1521/service",
+  "driverClass": "oracle.jdbc.OracleDriver",
+  "driverJar": "/path/to/ojdbc.jar",
+  "user": "reader",
+  "passwordEnv": "MIKU_RDB_PASSWORD"
+}
+```
+
+`passwordEnv` names an environment variable. It is optional for drivers that do not require a password. Use a dedicated database account with read-only privileges restricted to approved objects. Review function execution privileges too.
+
+## Query
+
+Pass one UTF-8 JSON request through standard input or supply a file path via `--input`.
+
+```sh
+java -jar target/miku-rdb-select-0.1.0-SNAPSHOT.jar query \
+  --project-root /path/to/project \
+  --config miku-rdb-select-config-sv001.json \
+  --input - <<'JSON'
+{"sql":"SELECT order_id FROM orders WHERE customer_id = ?","parameters":[{"type":"INTEGER","value":42}]}
+JSON
+```
+
+Supported parameter types are `INTEGER`, `BIGINT`, `DECIMAL`, `VARCHAR`, `DATE`, and `TIMESTAMP`. Supply decimals as strings and use a typed `null` for SQL NULL. Dates use `YYYY-MM-DD`; timestamps use a local date and time such as `2026-12-19T12:30:00`. Duplicate result labels and unsupported result types are rejected. Oracle DATE results are retrieved with their time component, and TIMESTAMP results use the standard JDBC timestamp getter. Oracle-specific time-zone types and LOBs are not supported yet. Oracle JDBC behavior remains unverified against an actual database.
+
+Each invocation uses a new date and sequence under `workplace/YYYYMMDD/miku-rdb-query/`. The input and output paths must be ignored and untracked in the target Git repository. Before putting sensitive data in any query, confirm the target repository's exclusion rules. Standard output returns a JSON object with absolute paths to the saved input, status and, when present, rows and metadata. Read the status before using rows. A missing status means completion is unknown.
+
+Result columns use JDBC type-specific getters. Character values become JSON strings, integer values and finite floating-point values become JSON numbers, booleans become JSON booleans, and SQL NULL becomes JSON null. DECIMAL and NUMERIC values are strings to preserve decimal precision. DATE, TIME and TIMESTAMP values are strings. Unsupported JDBC types, including LOBs, binary values and time-zone-aware columns, are rejected. Non-finite floating-point values are rejected.
+
+`rows.jsonl` contains one object per row and no diagnostic output. The actual filenames use the input stem followed by `-rows.jsonl`, `-status.json`, and `-metadata.json`. `resultComplete` applies to the submitted SQL including any SQL row limit.
+
+## Result-column metadata
+
+After a result set is opened, the CLI saves `-metadata.json` before reading rows. It can be available for a zero-row or incomplete result. Metadata does not establish that the query completed. Check `status.json` for completion.
+
+The object contains `schemaVersion`, `queryId`, and an ordered `columns` array. Each column records its one-based `index`, `label`, numeric JDBC `jdbcType`, database `typeName`, `precision`, `scale`, and `nullable` as `yes`, `no`, or `unknown`. The precision and scale are reported by the driver and may not represent useful values for every type. When the driver reports those operations unsupported, the corresponding field is JSON null. The CLI does not include underlying schema or table names. Metadata may reveal column and database type information, so keep it in the same Git-ignored area as query results.
+
+## Limits and safety
+
+The CLI sets JDBC query timeout to 180 seconds and limits emitted output to 10,000 rows and 64 MiB of UTF-8 JSONL, counting line breaks. A row is emitted in full or not at all. It checks for another row to distinguish an exact row limit from a truncated result.
+
+The CLI performs no SQL syntax or SELECT validation in this version. Send one SELECT per request. Database permissions are the access control boundary. The CLI uses `PreparedStatement` and `executeQuery()`, which alone do not guarantee read-only behavior. Restrict privileges and avoid side-effecting functions.
+
+Timeout behavior, including result fetching and cancellation, depends on the JDBC driver. A timeout does not establish that server-side work has stopped. The CLI does not coordinate concurrent processes. Agents should execute queries sequentially and avoid automatic retries after timeouts.
+
+Status values include `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. Exit codes are 0 for complete results, 2 for rejected input, 3 for an output limit, 4 for timeout, 5 for SQL errors and 6 for internal or file errors.
+
+Oracle-specific plans and Resource Manager integration are not implemented. See [TODO.md](TODO.md) for remaining work and test coverage.
+
+## Repository operation
+
+`workplace/` is local scratch space and only `workplace/.gitkeep` is tracked. Maven `target/`, bytecode, local settings and `.codex/skills/` are ignored.
+
+## License
+
+[Apache License 2.0](LICENSE)
