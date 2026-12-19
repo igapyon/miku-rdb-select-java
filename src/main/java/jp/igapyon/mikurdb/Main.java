@@ -22,7 +22,7 @@ public final class Main {
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(USAGE); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.2.2"); return 0; }
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.2.3"); return 0; }
         Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null;
         boolean metadataWritten = false;
         ObjectNode status = JSON.createObjectNode();
