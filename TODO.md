@@ -87,9 +87,15 @@ workplace/20261219/miku-rdb-query/
 
 ### L4 DB 負荷とメモリ・出力制限（高）
 
-- [ ] 信頼された接続設定に限って既定の180秒・10000行・64 MiBを引き下げられる設定案を実装する。検索リクエストから上限を緩められないようにし、実際の上限を status に記録する。最大行数+1 の JDBC maxRows と適切な fetchSize の採用可否を H2 で検証する。これらがDB内部処理量を保証しないことを説明する。
+- [x] JDBC query は forward-only / read-only の ResultSet を使い、fetch size 100 行を要求する。行数または JSONL バイト上限到達時は Statement.cancel() を要求して ResultSet を閉じる。fetch size とキャンセルはドライバー依存の best-effort で、DBサーバー側の停止保証ではない。
+- [x] JDBC transaction isolation を `TRANSACTION_READ_COMMITTED` に明示し、auto-commit を無効にする。結果処理後は正常・上限・エラーを問わず rollback し、commit は行わない。
+- [ ] H2 / Oracle JDBC で READ_COMMITTED の設定と、成功・上限・SQL error 時の transaction rollback、未対応 driver の診断を確認する。
+- [x] JDBC 実行前に `status: running` を作成し、phase checkpoint と100行ごとに一時ファイルから置換する（atomic move 対応時は原子的）。最終 status は JDBC resource の close 完了後に更新するため、close/cancel 中の停止も `running` と最終 checkpoint で判別できる。
+- [ ] JDBC resource の close/cancel 中断、強制終了、status 更新失敗の診断を再現して確認する。
+- [ ] H2 / Oracle JDBC で fetch size、上限到達時の追加 fetch と cancel の挙動を確認する。巨大な単一値が上限判定前にメモリへ載る制約も別途扱う。
+- [ ] 信頼された接続設定に限って既定の180秒・10000行・64 MiBを引き下げられる設定案を実装する。検索リクエストから上限を緩められないようにし、実際の上限を status に記録する。最大行数+1 の JDBC maxRows の採用可否を H2 で検証する。これらがDB内部処理量を保証しないことを説明する。
 - [ ] 接続・metadata・fetch の待ち時間とキャンセルの境界を整理する。ドライバー非対応時の扱いを定義し、サーバー停止を断定しない。Oracle の Resource Manager と実行計画による制御は実機待ちとする。
-- [ ] 巨大文字列の Reader による上限付き取得、行バッファのメモリ使用量、書き込み途中の障害時の扱いを検討・実装する。部分行が残った場合は resultComplete=false とし、利用側が判別できる仕様にする。status の途中書き込み対策も検討する。
+- [ ] 巨大文字列の Reader による上限付き取得、行バッファのメモリ使用量、書き込み途中の障害時の扱いを検討・実装する。部分行が残った場合は resultComplete=false とし、利用側が判別できる仕様にする。
 - [ ] 小さな設定上限を使い、上限ちょうど、1件超過、UTF-8 多バイト、巨大値、タイムアウト、I/O 障害を再現する。
 
 ### L5 保守性・配布・ドキュメント（中）
@@ -121,3 +127,59 @@ workplace/20261219/miku-rdb-query/
 ### Oracle 実機待ち
 
 Oracle DATE/TIMESTAMP/NUMBER の実際の取得値、別名・物理列の対応、REMARKS/COLUMN_DEF、権限不足時の挙動、接続・検索・フェッチのタイムアウト、EXPLAIN PLAN、Resource Manager を実機検証項目として残す。H2 やプロキシの成功を Oracle 実機の成功として扱わない。
+
+## Luna 実装計画（0.4.3 自己レビュー後、2026-12-20）
+
+担当: Luna。既存計画の L4/L5 に関連する次回の具体的な実装指示です。以下の R1〜R6 を順に進めます（既存の L 番号との重複を避けるため R 番号を使用）。Java 8 互換性、CLI 引数、出力ファイル名、JSON 契約、READ_COMMITTED、autoCommit=false、forward-only/read-only、fetch size 100、query timeout 180 秒、上限時 cancel、rollback を維持する。各段階で既存テストを実行し、結果をここに記録する。
+
+### R1 異常終了時の状態管理（最優先）
+
+- [x] `QueryExecutor.Result` を呼び出し側でも実行途中から参照できる状態管理に変更した。JSONL 行の書き込み成功ごとに件数・バイト数を更新し、例外時も Main が進捗を保持する。
+- [x] rollback 前 checkpoint は `running` と `resultComplete=false` を保存する。最終 status は QueryExecutor の rollback と JdbcSession の Connection・クラスローダー解放後に Main が保存する。
+- [x] metadata 出力の成功フラグを Result に保持し、後続処理失敗時も生成成功したファイルのパスを返す。
+- [ ] JDBC fetch の途中例外、rollback 失敗、metadata 書き込み失敗をテストダブル等で再現する。出力済み件数の保持、resultComplete=false、生成成功したファイルのみのパス返却を確認する。
+
+### R2 出力ファイル管理の分離
+
+- [x] 日付ディレクトリ生成、連番採番、予約、Git ignore・未追跡確認、出力パス管理を `QueryFiles` へ移した。
+- [ ] `QueryFiles` インスタンスで予約済み queryId とパスを保持し、オプションの出力も管理する。既存の CREATE_NEW による排他予約と残存ファイルの衝突回避を保持する。
+- [ ] 採番ごとの Git プロセス起動回数を削減する。候補パスごとの ignore・未追跡検査の意味を維持する。
+- [ ] 並行予約、欠番、metadata のみ残る番号、Git 除外漏れを既存・追加テストで確認する。
+
+### R3 JSONL 出力処理の整理
+
+- [x] `Main.LimitedBuffer` を削除し、テストを実運用の `JsonlWriter` に移した。
+- [x] JSONL 行数・UTF-8 バイト数を `JsonlWriter` が更新し、QueryExecutor は writer の件数を実行結果へ反映する。
+- [ ] 最大10,000行・64 MiB（改行込み）、上限ちょうどと超過の区別、行単位の制限を維持する。行数上限の追加 next() と cancel の現行契約を維持する。
+- [ ] 小さなバイト上限で UTF-8 多バイト文字、ちょうどの上限、超過する行の非出力を確認する。
+
+### R4 クラス間依存の整理
+
+- [x] 共通 JSON mapper と未知フィールド検証を `JsonSupport` に移し、metadata JSON 整形を `ResultMetadata` に移した。
+- [ ] 診断コード、終了コード、status 初期化・checkpoint・終端更新を `QueryStatus` に集約する。
+- [ ] テストが専用クラスを直接参照するよう変更し、`Main` のテスト用委譲メソッド・未使用 import・未使用メソッドを削除する。
+- [ ] 残る `Main` への逆依存とテスト用委譲メソッドを除去する。JDBC 定数・制限は対応する責務のクラスに置く。Main は CLI 入口と実行の orchestration を担当する。
+
+### R5 入力検証とタイムアウト
+
+- [x] request/config の不正 JSON 構文を `rejected`、終了コード2、INVALID_REQUEST に分類する。ファイル I/O 障害は終了コード6のまま。
+- [x] timeout は PreparedStatement.setQueryTimeout による query execution の制御であり、connection・metadata・cancel・rollback・close のポータブルな期限はないことをREADMEに明記した。ドライバー依存の停止は保証しない。
+- [x] README に不正 JSON を rejected とする入力契約を反映した。既存 help の診断・timeout説明は該当契約に合致する。
+
+### R6 回帰テストと完了条件
+
+- [ ] 正常終了、0件、行数・バイト上限、途中 SQLException、timeout、rollback 失敗、status の状態遷移、metadata 書き込み失敗、不正 JSON、並行ファイル予約を確認する。
+- [ ] 既存16件のテストと追加回帰テストを維持し、`mvn clean verify` を成功させる。生成 JAR の `--help` と `--version` を確認し、`git diff --check` を実行する。
+- [ ] 実装・検証の結果と残課題を TODO に記録する。Oracle 実機検証、バージョン更新、公開は既存計画に従う。
+
+### 自己レビュー後の残作業と優先順位（2026-12-20）
+
+自己レビュー時点の評価は 82/100。commit `bc62b34` と README/TODO の更新内容を静的に確認した。直近の Maven test は既存16件が成功している。以下を既存 R1〜R6 の補足とし、異常系の品質改善を優先する。
+
+- [ ] **高・入力検証（R5）** `JsonSupport` の mapper で request/config の重複キーと末尾の余分な JSON を拒否する。正常な単一 JSON、空白のみの末尾、不正な構文、重複キー、連続する JSON をテストする。入力拒否は終了コード2、ファイル I/O 障害は6を確認する。
+- [ ] **高・異常系回帰テスト（R1/R6）** JDBC テストダブルで fetch 途中、rollback、ResultSet/Statement/Connection の close、metadata 書き込みの失敗と SQLTimeoutException を再現する。出力済み行数・UTF-8 バイト数、診断コード、resultComplete=false、成功済み metadata のパス返却を確認する。解放処理中の status は running で resultComplete=false となることを確認する。
+- [ ] **高・停止対策（R5）** 既存の query timeout 180秒を維持し、接続・metadata・fetch・cancel・rollback・close で長時間停止するケースの対策を設計する。ドライバーのタイムアウト機能とプロセス単位の期限の適用範囲を検討し、H2 とテストダブルで検証可能な範囲を実装する。DBサーバー側の停止は断定しない。Oracle 固有の挙動は実機検証に残す。README への制約記載は実施済みだが、停止対策の実装は未完了。
+- [ ] **中・状態管理の集約（R4）** `QueryStatus` に初期化、checkpoint、診断、終端状態、終了コードを集約する。`QueryExecutor` の終端結果は JDBCSession の解放完了後に確定し、実行中の status と最終 status の契約をテストする。
+- [ ] **中・採番効率（R2）** `QueryFiles` に stdout パス一覧生成を移し、Git の検査を候補パス単位で維持しながらプロセス起動回数を減らす。既存番号、残存 output、並行予約、Git 除外漏れのテストを維持する。
+- [ ] **低・コード整理（R3/R4）** `Main` の不要な委譲メソッドと import を削除し、テストは専用クラスを直接参照する。JSONL の行数・バイト数の二重管理を解消し、多バイト文字を含む上限ちょうどと超過を実 writer で確認する。
+- [ ] **最終確認（R6）** README と CLI help の説明を実装に揃え、`mvn clean verify`、生成 JAR の `--help` と `--version`、`git diff --check` を実施し、実際のテスト件数と残課題を記録する。
