@@ -1,0 +1,8 @@
+.DS_Store
+*.class
+target/
+/.codex/skills/
+/workplace/*
+!/workplace/.gitkeep
+/.miku-rdb-select-local.json
+/miku-rdb-select-config-*.json
