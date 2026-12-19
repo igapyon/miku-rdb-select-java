@@ -257,4 +257,11 @@ class MainTest {
     assertFalse(Files.exists(root.resolve("workplace")));
   }
 
+
+  @Test void reportsReleaseVersion() throws Exception {
+    ByteArrayOutputStream output=new ByteArrayOutputStream();
+    assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
+    assertEquals("0.2.1",output.toString("UTF-8").trim());
+  }
+
 }
