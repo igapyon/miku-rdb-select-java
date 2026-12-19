@@ -11,7 +11,7 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.2.3.jar --help
+java -jar target/miku-rdb-select-0.3.0.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
@@ -33,7 +33,7 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 Pass one UTF-8 JSON request through standard input or supply a file path via `--input`.
 
 ```sh
-java -jar target/miku-rdb-select-0.2.3.jar query \
+java -jar target/miku-rdb-select-0.3.0.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
