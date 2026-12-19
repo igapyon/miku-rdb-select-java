@@ -36,13 +36,14 @@ public final class Main {
             "INPUTS",
             "  --input FILE reads a UTF-8 JSON file; --input - reads standard input. Limit: 1 MiB.",
             "  Request object:",
-            "    {\"sql\":\"SELECT id FROM items WHERE id = ?\",\"parameters\":[{\"type\":\"INTEGER\",\"value\":42}]}",
+            "    {\"sql\":\"SELECT id FROM items WHERE id = ?\",\"parameters\":[{\"type\":\"INTEGER\",\"value\":42}],\"metadata\":{\"database\":true}}",
             "  sql is one statement. parameters bind to ? placeholders in array order. Each parameter",
             "  has type and value; accepted types: INTEGER, BIGINT, DECIMAL, VARCHAR, DATE, TIMESTAMP.",
             "  INTEGER and BIGINT values are JSON integers. DECIMAL values are strings. VARCHAR, DATE,",
             "  and TIMESTAMP values are strings. DATE format: YYYY-MM-DD. TIMESTAMP is a local date",
-            "  and time, for example 2026-12-19T12:30:00. Use value:null for SQL NULL. Unknown fields",
-            "  are rejected. The CLI does not parse or validate SQL as read-only.",
+            "  and time, for example 2026-12-19T12:30:00. Use value:null for SQL NULL. Optional",
+            "  metadata.database:true requests source-table column metadata in a separate file.",
+            "  Unknown fields are rejected. The CLI does not parse or validate SQL as read-only.",
             "",
             "CONNECTION",
             "  --config FILE is a JSON object with required url, driverClass, driverJar fields and",
@@ -82,21 +83,23 @@ public final class Main {
             "  Files use the name miku-rdb-query-YYYYMMDD-NNNNN with these suffixes:",
             "    .json          saved request",
             "    -rows.jsonl    one JSON object per row, keyed by result column label",
-            "    -status.json   execution status",
+            "    -status.json   pretty-printed execution status",
             "    -metadata.json ordered result-column metadata, when a result set opens",
-            "    -connection.json configured id, displayName, and description, when present",
+            "    -database-metadata.json source-table column metadata when metadata.database is true",
+            "    -connection.json pretty-printed configured id, displayName, and description, when present",
             "  Before saving, the CLI checks every candidate path with Git: each must be ignored",
             "  and untracked. To inspect a candidate yourself, run both commands (replace DATE/NNNNN):",
             "    git -C DIR check-ignore -v -- workplace/DATE/miku-rdb-query/miku-rdb-query-DATE-NNNNN.json",
             "    git -C DIR ls-files --error-unmatch -- workplace/DATE/miku-rdb-query/miku-rdb-query-DATE-NNNNN.json",
             "  The first must match an ignore rule; the second must exit nonzero (the path is untracked).",
-            "  Repeat for -rows.jsonl, -status.json, -metadata.json, and -connection.json when",
-            "  connection metadata is configured. The CLI checks these exact",
+            "  Repeat for -rows.jsonl, -status.json, -metadata.json, -database-metadata.json when",
+            "  requested, and -connection.json when connection metadata is configured. The CLI checks these exact",
             "  paths itself and rejects the run if any path is not ignored/untracked; it skips a",
             "  sequence if any run file already exists.",
             "  After the request path is reserved and status.json is written, stdout returns a JSON",
             "  object with absolute input and status paths, plus rows if that file was created and",
-            "  metadata if metadata was written and connection if a connection metadata file was saved.",
+            "  metadata if result metadata was written, databaseMetadata if requested and available,",
+            "  and connection if a connection metadata file was saved.",
             "  input is the saved request copy, not the --input source.",
             "  Failures before reservation produce no path JSON;",
             "  failure to write status prints \"Cannot write status\" to stderr and returns 6 without",
@@ -108,8 +111,12 @@ public final class Main {
             "  and bytesEmitted. Use rows only when resultComplete is true; errors or output limits can",
             "  leave a partial rows file. row_limit and byte_limit set resultComplete=false.",
             "  metadata.json contains schemaVersion, queryId, and an ordered columns array with index,",
-            "  label, jdbcType, typeName, precision, scale, nullable. It is saved before row fetching,",
-            "  so metadata does not prove query completion. It does not include table or schema names.",
+            "  columnLabel, columnName, columnType, columnTypeName, precision, scale, nullable.",
+            "  Each column is one JSON line. It is saved before row fetching, so it does not prove completion.",
+            "  database-metadata.json uses DatabaseMetaData.getColumns fields, one line per result column.",
+            "  Columns are matched only when the driver reports catalog/schema/table/column names.",
+            "  Unresolved or ambiguous sources are marked in sourceStatus. Oracle requests enable",
+            "  remarksReporting, which can be slower.",
             "  Character values become JSON strings; integer and finite floating-point values become",
             "  numbers; booleans become booleans; SQL NULL becomes null; DECIMAL and NUMERIC become",
             "  strings; DATE, TIME, and TIMESTAMP become strings. Duplicate column labels, unsupported",
@@ -143,9 +150,9 @@ public final class Main {
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(HELP); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.3.1"); return 0; }
-        Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, connectionPath = null;
-        boolean metadataWritten = false, connectionWritten = false;
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.0"); return 0; }
+        Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, databaseMetadataPath = null, connectionPath = null;
+        boolean metadataWritten = false, databaseMetadataWritten = false, connectionWritten = false;
         ObjectNode status = JSON.createObjectNode();
         int rows = 0; long bytes = 0;
         try {
@@ -161,7 +168,17 @@ public final class Main {
             JsonNode request = JSON.readTree(input);
             if (request==null || !request.isObject() || !request.path("sql").isTextual() || request.path("sql").asText().trim().isEmpty() || !request.path("parameters").isArray())
                 throw new IllegalArgumentException("Expected sql and parameters array");
-            rejectUnknown(request, "sql", "parameters");
+            rejectUnknown(request, "sql", "parameters", "metadata");
+            boolean databaseMetadataRequested = false;
+            if (request.has("metadata")) {
+                JsonNode metadataRequest = request.get("metadata");
+                if (!metadataRequest.isObject()) throw new IllegalArgumentException("Invalid metadata settings");
+                rejectUnknown(metadataRequest, "database");
+                if (metadataRequest.has("database")) {
+                    if (!metadataRequest.get("database").isBoolean()) throw new IllegalArgumentException("Invalid metadata settings");
+                    databaseMetadataRequested = metadataRequest.get("database").asBoolean();
+                }
+            }
             for (JsonNode parameter : request.path("parameters")) validateParameter(parameter);
             JsonNode connection;
             try (InputStream configInput = Files.newInputStream(Paths.get(opts.get("--config")))) {
@@ -187,7 +204,7 @@ public final class Main {
             for (int number=1; number<=99999; number++) {
                 String stem=prefix+String.format(Locale.ROOT,"%05d",number);
                 Path candidate=dir.resolve(stem+".json");
-                if (!ignoredAndUntracked(root, candidate) || !ignoredAndUntracked(root, dir.resolve(stem+"-rows.jsonl")) || !ignoredAndUntracked(root,dir.resolve(stem+"-status.json")) || !ignoredAndUntracked(root,dir.resolve(stem+"-metadata.json")) || (!connectionInfo.isEmpty() && !ignoredAndUntracked(root,dir.resolve(stem+"-connection.json"))))
+                if (!ignoredAndUntracked(root, candidate) || !ignoredAndUntracked(root, dir.resolve(stem+"-rows.jsonl")) || !ignoredAndUntracked(root,dir.resolve(stem+"-status.json")) || !ignoredAndUntracked(root,dir.resolve(stem+"-metadata.json")) || (databaseMetadataRequested && !ignoredAndUntracked(root,dir.resolve(stem+"-database-metadata.json"))) || (!connectionInfo.isEmpty() && !ignoredAndUntracked(root,dir.resolve(stem+"-connection.json"))))
                     throw new IllegalArgumentException("Output paths must be Git-ignored and untracked");
                 Files.createDirectories(dir);
                 boolean occupied=false;
@@ -200,9 +217,10 @@ public final class Main {
             String stem=inputPath.getFileName().toString().replaceFirst("\\.json$","");
             rowsPath=dir.resolve(stem+"-rows.jsonl"); statusPath=dir.resolve(stem+"-status.json");
             metadataPath=dir.resolve(stem+"-metadata.json");
+            if (databaseMetadataRequested) databaseMetadataPath=dir.resolve(stem+"-database-metadata.json");
             if (!connectionInfo.isEmpty()) {
                 connectionPath=dir.resolve(stem+"-connection.json");
-                Files.write(connectionPath,JSON.writeValueAsBytes(connectionInfo),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+                Files.write(connectionPath,JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(connectionInfo),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                 connectionWritten=true;
             }
             status.put("schemaVersion",1); status.put("queryId",stem);
@@ -216,6 +234,8 @@ public final class Main {
                     if(password==null) throw new IllegalArgumentException("Password environment variable is missing");
                     properties.setProperty("password",password);
                 }
+                if (databaseMetadataRequested && connection.path("driverClass").asText().startsWith("oracle."))
+                    properties.setProperty("remarksReporting", "true");
                 try (Connection db=driver.connect(connection.path("url").asText(),properties)) {
                     if(db==null) throw new SQLException("Driver does not accept connection URL");
                     boolean oracle = db.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT).contains("oracle");
@@ -224,9 +244,15 @@ public final class Main {
                         int index=1; for(JsonNode p:request.path("parameters")) bind(ps,index++,p);
                         try (ResultSet rs=ps.executeQuery(); OutputStream out=Files.newOutputStream(rowsPath,StandardOpenOption.CREATE_NEW)) {
                             ResultSetMetaData md=rs.getMetaData();
-                            Files.write(metadataPath, JSON.writeValueAsBytes(columnMetadata(md,stem)),
+                            Files.write(metadataPath, formatColumnMetadata(columnMetadata(md,stem)),
                                     StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                             metadataWritten = true;
+                            if (databaseMetadataRequested) {
+                                ObjectNode databaseMetadata = databaseColumnMetadata(db.getMetaData(), md, stem);
+                                Files.write(databaseMetadataPath, formatColumnMetadata(databaseMetadata),
+                                        StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+                                databaseMetadataWritten = true;
+                            }
                             Set<String> labels=new HashSet<>();
                             for(int i=1;i<=md.getColumnCount();i++) if(!labels.add(md.getColumnLabel(i))) throw new SQLException("Duplicate column label");
                             String outcome="success";
@@ -253,10 +279,11 @@ public final class Main {
         status.put("rowsEmitted",rows); status.put("bytesEmitted",bytes);
         if(statusPath!=null) {
             try {
-                Files.write(statusPath,JSON.writeValueAsBytes(status),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+                Files.write(statusPath,JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(status),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                 ObjectNode result=JSON.createObjectNode(); result.put("input",inputPath.toString()); result.put("status",statusPath.toString());
                 if(rowsPath!=null && Files.exists(rowsPath)) result.put("rows",rowsPath.toString());
                 if(metadataWritten) result.put("metadata",metadataPath.toString());
+                if(databaseMetadataWritten) result.put("databaseMetadata",databaseMetadataPath.toString());
                 if(connectionWritten) result.put("connection",connectionPath.toString());
                 stdout.println(JSON.writeValueAsString(result));
             } catch(IOException ex) { stderr.println("Cannot write status"); return 6; }
@@ -271,15 +298,19 @@ public final class Main {
     }
     static ObjectNode columnMetadata(ResultSetMetaData md, String queryId) throws SQLException {
         ObjectNode result = JSON.createObjectNode();
-        result.put("schemaVersion", 1);
+        result.put("schemaVersion", 2);
         result.put("queryId", queryId);
         ArrayNode columns = result.putArray("columns");
         for (int index = 1; index <= md.getColumnCount(); index++) {
             ObjectNode column = columns.addObject();
             column.put("index", index);
-            column.put("label", md.getColumnLabel(index));
-            column.put("jdbcType", md.getColumnType(index));
-            column.put("typeName", md.getColumnTypeName(index));
+            column.put("columnLabel", md.getColumnLabel(index));
+            column.put("columnName", md.getColumnName(index));
+            column.put("catalogName", md.getCatalogName(index));
+            column.put("schemaName", md.getSchemaName(index));
+            column.put("tableName", md.getTableName(index));
+            column.put("columnType", md.getColumnType(index));
+            column.put("columnTypeName", md.getColumnTypeName(index));
             try { column.put("precision", md.getPrecision(index)); }
             catch (SQLFeatureNotSupportedException ex) { column.putNull("precision"); }
             try { column.put("scale", md.getScale(index)); }
@@ -291,6 +322,106 @@ public final class Main {
                     : nullable == ResultSetMetaData.columnNullable ? "yes" : "unknown");
         }
         return result;
+    }
+
+    static ObjectNode databaseColumnMetadata(DatabaseMetaData database, ResultSetMetaData resultSet, String queryId) throws SQLException {
+        ObjectNode result = JSON.createObjectNode();
+        result.put("schemaVersion", 1);
+        result.put("queryId", queryId);
+        ArrayNode columns = result.putArray("columns");
+        String escape;
+        try { escape = database.getSearchStringEscape(); }
+        catch (SQLException ex) { escape = null; }
+        for (int index = 1; index <= resultSet.getColumnCount(); index++) {
+            ObjectNode column = columns.addObject();
+            column.put("resultColumnIndex", index);
+            try {
+                String catalog = resultSet.getCatalogName(index);
+                String schema = resultSet.getSchemaName(index);
+                String table = resultSet.getTableName(index);
+                String name = resultSet.getColumnName(index);
+                if (table == null || table.isEmpty() || name == null || name.isEmpty()) {
+                    column.put("sourceStatus", "unavailable");
+                    continue;
+                }
+                ObjectNode match = null;
+                int matches = 0;
+                try (ResultSet source = database.getColumns(emptyToNull(catalog), emptyToNull(schema),
+                        escapeMetadataPattern(table, escape), escapeMetadataPattern(name, escape))) {
+                    while (source.next()) {
+                        String sourceCatalog = source.getString("TABLE_CAT");
+                        String sourceSchema = source.getString("TABLE_SCHEM");
+                        if (!table.equals(source.getString("TABLE_NAME")) || !name.equals(source.getString("COLUMN_NAME"))) continue;
+                        if (catalog != null && !catalog.isEmpty() && !catalog.equals(sourceCatalog)) continue;
+                        if (schema != null && !schema.isEmpty() && !schema.equals(sourceSchema)) continue;
+                        match = databaseColumn(source);
+                        matches++;
+                    }
+                }
+                if (matches == 1) {
+                    column.setAll(match);
+                    column.put("resultColumnIndex", index);
+                    column.put("sourceStatus", "matched");
+                } else {
+                    column.put("sourceStatus", matches == 0 ? "not_found" : "ambiguous");
+                }
+            } catch (SQLException ex) {
+                column.put("sourceStatus", "unavailable");
+            }
+        }
+        return result;
+    }
+
+    static ObjectNode databaseColumn(ResultSet source) throws SQLException {
+        ObjectNode column = JSON.createObjectNode();
+        putNullable(column, "tableCatalog", source.getString("TABLE_CAT"));
+        putNullable(column, "tableSchema", source.getString("TABLE_SCHEM"));
+        column.put("tableName", source.getString("TABLE_NAME"));
+        column.put("columnName", source.getString("COLUMN_NAME"));
+        column.put("dataType", source.getInt("DATA_TYPE"));
+        column.put("typeName", source.getString("TYPE_NAME"));
+        putNullableInt(column, "columnSize", source, "COLUMN_SIZE");
+        putNullableInt(column, "decimalDigits", source, "DECIMAL_DIGITS");
+        int nullable = source.getInt("NULLABLE");
+        column.put("nullable", nullable == DatabaseMetaData.columnNoNulls ? "no"
+                : nullable == DatabaseMetaData.columnNullable ? "yes" : "unknown");
+        putNullable(column, "remarks", source.getString("REMARKS"));
+        putNullable(column, "columnDef", source.getString("COLUMN_DEF"));
+        putNullableInt(column, "ordinalPosition", source, "ORDINAL_POSITION");
+        putNullable(column, "isAutoIncrement", source.getString("IS_AUTOINCREMENT"));
+        putNullable(column, "isGeneratedColumn", source.getString("IS_GENERATEDCOLUMN"));
+        return column;
+    }
+
+    static void putNullable(ObjectNode object, String field, String value) {
+        if (value == null) object.putNull(field); else object.put(field, value);
+    }
+
+    static void putNullableInt(ObjectNode object, String field, ResultSet row, String sourceField) throws SQLException {
+        int value = row.getInt(sourceField);
+        if (row.wasNull()) object.putNull(field); else object.put(field, value);
+    }
+
+    static String emptyToNull(String value) { return value == null || value.isEmpty() ? null : value; }
+
+    static String escapeMetadataPattern(String value, String escape) {
+        if (escape == null || escape.isEmpty()) return value;
+        return value.replace(escape, escape + escape).replace("%", escape + "%").replace("_", escape + "_");
+    }
+
+    static byte[] formatColumnMetadata(ObjectNode metadata) throws IOException {
+        ArrayNode columns = (ArrayNode) metadata.get("columns");
+        StringBuilder json = new StringBuilder();
+        json.append("{\n  \"schemaVersion\": ").append(metadata.get("schemaVersion"));
+        json.append(",\n  \"queryId\": ").append(JSON.writeValueAsString(metadata.get("queryId").asText()));
+        json.append(",\n  \"columns\": [");
+        for (int index = 0; index < columns.size(); index++) {
+            json.append(index == 0 ? "\n" : ",\n");
+            json.append("    ").append(JSON.writeValueAsString(columns.get(index)));
+        }
+        if (!columns.isEmpty()) json.append('\n').append("  ");
+        json.append("]\n}");
+        return json.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     static final class OutputLimit extends IOException {}

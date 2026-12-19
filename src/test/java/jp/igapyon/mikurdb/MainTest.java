@@ -24,24 +24,35 @@ class MainTest {
     String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
     com.fasterxml.jackson.databind.node.ObjectNode cfg=Main.JSON.createObjectNode();
     com.fasterxml.jackson.databind.node.ObjectNode conn=cfg;
-    conn.put("url",url+";ACCESS_MODE_DATA=r"); conn.put("driverClass","org.h2.Driver");conn.put("driverJar",jar);conn.put("user","sa");
+    conn.put("url",url+";ACCESS_MODE_DATA=r"); conn.put("driverClass","org.h2.Driver");conn.put("driverJar",jar);conn.put("user","sa");conn.put("id","orders");conn.put("displayName","Orders DB");
     Files.write(config,Main.JSON.writeValueAsBytes(cfg));
     String request="{\"sql\":\"SELECT id FROM orders WHERE customer = ?\",\"parameters\":[{\"type\":\"INTEGER\",\"value\":42}]}";
     ByteArrayOutputStream out=new ByteArrayOutputStream(),err=new ByteArrayOutputStream();
     int code=Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(request.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(err));
     assertEquals(0,code,err.toString("UTF-8"));
     JsonNode result=Main.JSON.readTree(out.toByteArray());
-    JsonNode status=Main.JSON.readTree(Files.readAllBytes(Paths.get(result.path("status").asText())));
+    assertFalse(result.has("databaseMetadata"));
+    byte[] statusBytes=Files.readAllBytes(Paths.get(result.path("status").asText()));
+    assertTrue(new String(statusBytes,StandardCharsets.UTF_8).contains("\n  \"schemaVersion\""));
+    JsonNode status=Main.JSON.readTree(statusBytes);
     assertTrue(status.path("resultComplete").asBoolean());assertEquals(1,status.path("rowsEmitted").asInt());
+    assertTrue(result.has("connection"));
+    byte[] connectionBytes=Files.readAllBytes(Paths.get(result.path("connection").asText()));
+    assertTrue(new String(connectionBytes,StandardCharsets.UTF_8).contains("\n  \"id\""));
+    JsonNode connectionSnapshot=Main.JSON.readTree(connectionBytes);
+    assertEquals("orders",connectionSnapshot.path("id").asText());
     assertEquals(1,Main.JSON.readTree(Files.readAllBytes(Paths.get(result.path("rows").asText()))).path("ID").asInt());
-    JsonNode metadata=Main.JSON.readTree(Files.readAllBytes(Paths.get(result.path("metadata").asText())));
-    assertEquals(1,metadata.path("schemaVersion").asInt());
+    Path resultMetadataPath=Paths.get(result.path("metadata").asText());
+    JsonNode metadata=Main.JSON.readTree(Files.readAllBytes(resultMetadataPath));
+    assertEquals(1L,Files.readAllLines(resultMetadataPath,StandardCharsets.UTF_8).stream().filter(line->line.startsWith("    {")).count());
+    assertEquals(2,metadata.path("schemaVersion").asInt());
     assertEquals(status.path("queryId"),metadata.path("queryId"));
     JsonNode column=metadata.path("columns").get(0);
     assertEquals(1,column.path("index").asInt());
-    assertEquals("ID",column.path("label").asText());
-    assertEquals(Types.INTEGER,column.path("jdbcType").asInt());
-    assertEquals("INTEGER",column.path("typeName").asText());
+    assertEquals("ID",column.path("columnLabel").asText());
+    assertEquals("ID",column.path("columnName").asText());
+    assertEquals(Types.INTEGER,column.path("columnType").asInt());
+    assertEquals("INTEGER",column.path("columnTypeName").asText());
     assertTrue(column.has("precision"));assertTrue(column.has("scale"));
     assertTrue(java.util.Arrays.asList("yes","no","unknown").contains(column.path("nullable").asText()));
     out.reset();
@@ -50,8 +61,36 @@ class MainTest {
     JsonNode emptyResult=Main.JSON.readTree(out.toByteArray());
     JsonNode emptyStatus=Main.JSON.readTree(Files.readAllBytes(Paths.get(emptyResult.path("status").asText())));
     assertEquals(0,emptyStatus.path("rowsEmitted").asInt());
-    assertEquals("ID",Main.JSON.readTree(Files.readAllBytes(Paths.get(emptyResult.path("metadata").asText()))).path("columns").get(0).path("label").asText());
+    assertEquals("ID",Main.JSON.readTree(Files.readAllBytes(Paths.get(emptyResult.path("metadata").asText()))).path("columns").get(0).path("columnLabel").asText());
   }
+  @Test void databaseMetadataIsOptInAndOneColumnPerLine() throws Exception {
+    assertEquals(0,new ProcessBuilder("git","init","-q",root.toString()).start().waitFor());
+    Files.write(root.resolve(".gitignore"),"workplace/\n".getBytes(StandardCharsets.UTF_8));
+    String url="jdbc:h2:file:"+root.resolve("db").toString();
+    try(Connection c=DriverManager.getConnection(url,"sa",""); Statement s=c.createStatement()) {
+      s.execute("CREATE TABLE orders (id INT, customer INT)");
+      s.execute("INSERT INTO orders VALUES (1,42)");
+    }
+    String jar=Paths.get(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+    com.fasterxml.jackson.databind.node.ObjectNode cfg=Main.JSON.createObjectNode();
+    cfg.put("url",url+";ACCESS_MODE_DATA=r");cfg.put("driverClass","org.h2.Driver");cfg.put("driverJar",jar);cfg.put("user","sa");
+    Path config=root.resolve("connection.json");Files.write(config,Main.JSON.writeValueAsBytes(cfg));
+    String request="{\"sql\":\"SELECT id, customer FROM orders\",\"parameters\":[],\"metadata\":{\"database\":true}}";
+    ByteArrayOutputStream out=new ByteArrayOutputStream(),err=new ByteArrayOutputStream();
+    int code=Main.run(new String[]{"query","--project-root",root.toString(),"--config",config.toString(),"--input","-"},new ByteArrayInputStream(request.getBytes(StandardCharsets.UTF_8)),new PrintStream(out),new PrintStream(err));
+    assertEquals(0,code,err.toString("UTF-8"));
+    JsonNode result=Main.JSON.readTree(out.toByteArray());
+    assertTrue(result.path("databaseMetadata").asText().endsWith("-database-metadata.json"));
+    Path metadataPath=Paths.get(result.path("databaseMetadata").asText());
+    String contents=new String(Files.readAllBytes(metadataPath),StandardCharsets.UTF_8);
+    JsonNode metadata=Main.JSON.readTree(contents);
+    assertEquals(2,metadata.path("columns").size());
+    assertEquals(result.path("input").asText().replaceFirst("\\.json$",""),metadata.path("queryId").asText());
+    assertEquals(2L,Files.readAllLines(metadataPath,StandardCharsets.UTF_8).stream().filter(line->line.startsWith("    {")).count());
+    assertEquals("matched",metadata.path("columns").get(0).path("sourceStatus").asText());
+    assertEquals("ID",metadata.path("columns").get(0).path("columnName").asText());
+  }
+
   @Test void rejectsWhenOutputIsNotIgnored() throws Exception {
     Process git=new ProcessBuilder("git","init","-q",root.toString()).start();assertEquals(0,git.waitFor());
     Path config=root.resolve("config.json");
@@ -75,7 +114,7 @@ class MainTest {
     JsonNode first=Main.JSON.readTree(out.toByteArray());
     JsonNode status=Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("status").asText())));
     assertEquals("row_limit",status.path("status").asText());
-    assertEquals("X",Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("metadata").asText()))).path("columns").get(0).path("label").asText());
+    assertEquals("X",Main.JSON.readTree(Files.readAllBytes(Paths.get(first.path("metadata").asText()))).path("columns").get(0).path("columnLabel").asText());
     assertEquals(10000,status.path("rowsEmitted").asInt());
     assertFalse(status.path("resultComplete").asBoolean());
     out.reset();
@@ -261,7 +300,7 @@ class MainTest {
   @Test void reportsReleaseVersion() throws Exception {
     ByteArrayOutputStream output=new ByteArrayOutputStream();
     assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
-    assertEquals("0.3.1",output.toString("UTF-8").trim());
+    assertEquals("0.4.0",output.toString("UTF-8").trim());
   }
 
 }
