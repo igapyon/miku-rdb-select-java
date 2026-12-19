@@ -11,7 +11,7 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.2.2.jar --help
+java -jar target/miku-rdb-select-0.2.3.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
@@ -33,7 +33,7 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 Pass one UTF-8 JSON request through standard input or supply a file path via `--input`.
 
 ```sh
-java -jar target/miku-rdb-select-0.2.2.jar query \
+java -jar target/miku-rdb-select-0.2.3.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
@@ -73,7 +73,9 @@ Oracle-specific plans and Resource Manager integration are not implemented. See 
 
 ## GitHub Releases
 
-Push a `vMAJOR.MINOR.PATCH` tag matching the version in `pom.xml` to run the `Release` workflow. It runs `mvn --batch-mode --no-transfer-progress verify`, checks both JARs and the executable's `--version` output, then creates a GitHub Release with the executable shaded JAR and the source JAR attached. The workflow validates the tag and Maven version and requires the tag to exist; it does not create or push tags.
+Publish a GitHub Release with a `vMAJOR.MINOR.PATCH` tag matching the version in `pom.xml` to run the `Release` workflow. It checks out the tag, runs `mvn --batch-mode --no-transfer-progress verify`, checks both JARs and the executable's `--version` output, and attaches the executable shaded JAR and the source JAR to the Release. Create and publish the Release and its tag through GitHub.
+
+To retry an incomplete upload, run the `Release` workflow manually from the default branch and provide the existing Release's tag. The workflow uploads missing JARs, skips matching existing assets, and stops if an existing asset differs from the newly built file.
 
 ## License
 

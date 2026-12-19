@@ -1,9 +1,14 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing vMAJOR.MINOR.PATCH tag to build or repair
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,10 +16,24 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.event.release.tag_name }}
     steps:
+      - name: Validate requested tag format
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+
+          tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
+              raise SystemExit(f"Expected a stable vMAJOR.MINOR.PATCH tag; got {tag!r}")
+          PY
+
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
       - name: Set up Java 17
@@ -26,8 +45,6 @@ jobs:
 
       - name: Validate release tag against Maven version
         id: release-version
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
           import os
@@ -66,17 +83,27 @@ jobs:
             exit 1
           fi
 
-      - name: Create GitHub Release with JARs
+      - name: Attach GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_VERSION: ${{ steps.release-version.outputs.version }}
         run: |
           executable_jar="target/miku-rdb-select-${RELEASE_VERSION}.jar"
           sources_jar="target/miku-rdb-select-${RELEASE_VERSION}-sources.jar"
-          gh release create "$RELEASE_TAG" \
-            "$executable_jar" \
-            "$sources_jar" \
-            --verify-tag \
-            --title "$RELEASE_TAG" \
-            --generate-notes
+          existing_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          asset_dir="$RUNNER_TEMP/existing-release-assets"
+          mkdir -p "$asset_dir"
+          for artifact in "$executable_jar" "$sources_jar"; do
+            asset_name="${artifact##*/}"
+            if printf '%s\n' "$existing_assets" | grep -Fqx "$asset_name"; then
+              gh release download "$RELEASE_TAG" --pattern "$asset_name" --dir "$asset_dir"
+              if cmp -s "$artifact" "$asset_dir/$asset_name"; then
+                echo "Existing release asset matches: $asset_name"
+              else
+                echo "Existing release asset differs; refusing to overwrite: $asset_name" >&2
+                exit 1
+              fi
+            else
+              gh release upload "$RELEASE_TAG" "$artifact"
+            fi
+          done
