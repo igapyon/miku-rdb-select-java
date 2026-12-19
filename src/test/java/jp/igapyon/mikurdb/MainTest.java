@@ -163,13 +163,16 @@ class MainTest {
   }
 
   @Test void boundedBufferCountsEncodedBytes() throws Exception {
-    Main.LimitedBuffer buffer=new Main.LimitedBuffer(6);
-    buffer.write("あ".getBytes(StandardCharsets.UTF_8));
-    buffer.write("い".getBytes(StandardCharsets.UTF_8));
-    assertThrows(Main.OutputLimit.class,()->buffer.write('x'));
-    assertEquals(6,buffer.bytes().length);
-    Main.LimitedBuffer small=new Main.LimitedBuffer(8);
-    assertThrows(Main.OutputLimit.class,()->Main.JSON.writeValue(small,Main.JSON.createObjectNode().put("key","abcdef")));
+    ByteArrayOutputStream output=new ByteArrayOutputStream();
+    JsonlWriter writer=new JsonlWriter(output,Main.JSON,12);
+    writer.write(Main.JSON.createObjectNode().put("v","あ"));
+    assertEquals(output.size(),writer.bytes());
+    assertEquals(1,writer.rows());
+    ByteArrayOutputStream limitedOutput=new ByteArrayOutputStream();
+    JsonlWriter limited=new JsonlWriter(limitedOutput,Main.JSON,8);
+    assertThrows(JsonlWriter.LimitExceeded.class,
+        ()->limited.write(Main.JSON.createObjectNode().put("key","abcdef")));
+    assertEquals(0,limitedOutput.size());
   }
 
   @Test void concurrentQueriesReserveDistinctNames() throws Exception {
@@ -350,7 +353,7 @@ class MainTest {
   @Test void reportsReleaseVersion() throws Exception {
     ByteArrayOutputStream output=new ByteArrayOutputStream();
     assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
-    assertEquals("0.4.2",output.toString("UTF-8").trim());
+    assertEquals("0.4.3",output.toString("UTF-8").trim());
   }
 
 }

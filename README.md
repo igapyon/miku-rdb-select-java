@@ -11,7 +11,7 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.4.2.jar --help
+java -jar target/miku-rdb-select-0.4.3.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
@@ -35,10 +35,10 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 
 ## Query
 
-Pass one UTF-8 JSON request through standard input or supply a file path via `--input`.
+Pass one JSON request encoded as UTF-8 through standard input or supply a UTF-8 JSON file via `--input`. Both input methods use the same encoding requirement.
 
 ```sh
-java -jar target/miku-rdb-select-0.4.2.jar query \
+java -jar target/miku-rdb-select-0.4.3.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
@@ -48,7 +48,7 @@ JSON
 
 Add `"metadata":{"database":true}` to the request to opt in to `-database-metadata.json`. Without that field, no database metadata lookup is performed.
 
-The request object accepts only `sql`, `parameters`, and optional `metadata`. `sql` must be a non-empty string and `parameters` must be an array. Each parameter has exactly `type` and `value`. Integer parameters must fit their JDBC range, decimals are strings, and a typed `null` binds SQL NULL. Date and timestamp strings are passed to JDBC's value parsers. `metadata` must be an object containing only optional boolean `database`. Unknown fields are rejected. The complete UTF-8 request is limited to 1 MiB.
+The request object accepts only `sql`, `parameters`, and optional `metadata`. `sql` must be a non-empty string and `parameters` must be an array. Each parameter has exactly `type` and `value`. Integer parameters must fit their JDBC range, decimals are strings, and a typed `null` binds SQL NULL. Date and timestamp strings are passed to JDBC's value parsers. `metadata` must be an object containing only optional boolean `database`. Unknown fields and malformed JSON are rejected. The complete UTF-8 request is limited to 1 MiB.
 
 Supported parameter types are `INTEGER`, `BIGINT`, `DECIMAL`, `VARCHAR`, `DATE`, and `TIMESTAMP`. Supply decimals as strings and use a typed `null` for SQL NULL. Dates use `YYYY-MM-DD`; timestamps use a local date and time such as `2026-12-19T12:30:00`. Duplicate result labels and unsupported result types are rejected. Oracle DATE results are retrieved with their time component, and TIMESTAMP results use the standard JDBC timestamp getter. Oracle-specific time-zone types and LOBs are not supported yet. Oracle JDBC behavior remains unverified against an actual database.
 
@@ -119,13 +119,15 @@ The two output paths share the same `queryId`; each `columns` entry remains on o
 
 ## Limits and safety
 
-The CLI sets JDBC query timeout to 180 seconds and limits emitted output to 10,000 rows and 64 MiB of UTF-8 JSONL, counting line breaks. A row is emitted in full or not at all. It checks for another row to distinguish an exact row limit from a truncated result.
+The CLI uses a forward-only, read-only `ResultSet` and requests a JDBC fetch size of 100 rows. Fetch size is a driver hint, not a memory or result-size limit; drivers may interpret or ignore it. The CLI sets JDBC query timeout to 180 seconds and limits emitted output to 10,000 rows and 64 MiB of UTF-8 JSONL, counting line breaks. A row is emitted in full or not at all. It checks for another row to distinguish an exact row limit from a truncated result. When either output limit is reached, it requests statement cancellation and closes the `ResultSet`.
 
 The CLI performs no SQL syntax or SELECT validation in this version. Send one SELECT per request. Database permissions are the access control boundary. The CLI uses `PreparedStatement` and `executeQuery()`, which alone do not guarantee read-only behavior. Restrict privileges and avoid side-effecting functions.
 
-Timeout behavior, including result fetching and cancellation, depends on the JDBC driver. A timeout does not establish that server-side work has stopped. The CLI does not coordinate concurrent processes. Agents should execute queries sequentially and avoid automatic retries after timeouts.
+The CLI sets JDBC transaction isolation to `Connection.TRANSACTION_READ_COMMITTED` and disables auto-commit for each connection. After result processing, including successful queries, it rolls back the transaction rather than committing query-side effects. A driver that does not support this isolation level will fail the query. The 180-second timeout is applied with `PreparedStatement.setQueryTimeout` to query execution. JDBC does not provide this CLI a portable deadline for driver connection, metadata calls, cancellation, rollback, or resource close. A driver may block in those operations, so the timeout does not bound the full process runtime.
 
-Status values include `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. A status file contains `schemaVersion`, `queryId`, `phase`, `status`, `resultComplete`, `rowsEmitted`, and `bytesEmitted`. On failures after reservation it also contains `diagnosticCode`. JDBC exceptions add `sqlState` (JSON null when the driver supplies none) and `vendorCode`, including 0 when that is the driver's code. `phase` is the last processing stage reached: `connect`, `prepare`, `execute`, `metadata`, `fetch`, or `complete`. It remains `complete` after a successful query even when a row or byte limit made `resultComplete` false. Diagnostic codes are `JDBC_TIMEOUT`, `JDBC_ERROR`, `INVALID_REQUEST`, and `INTERNAL_ERROR`. The tool's SQLState values are `MKR01` for duplicate result labels, `MKR02` for an unsupported Oracle time-zone type, and `MKR03` for an unsupported JDBC result type. Other SQLState and vendorCode values are supplied by the driver. Raw exception messages, SQL text, and credentials are omitted.
+Fetch and cancellation behavior depends on the JDBC driver. On a row or byte limit, cancellation is best-effort; closing the cursor stops further application reads but does not establish that server-side work has stopped. A timeout likewise does not establish that server-side work has stopped. A single very large value can be materialized by the JDBC driver before the JSONL byte limit is evaluated. The CLI does not coordinate concurrent processes. Agents should execute queries sequentially and avoid automatic retries after timeouts.
+
+Status values include `running`, `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. A `running` status is created before JDBC work and replaced from a temporary file at processing-stage checkpoints and every 100 emitted rows; replacement is atomic when the filesystem supports it. If the CLI is still running, or was interrupted before its final update, `running` means completion is unknown; it is not safe to treat the rows as complete. A status file contains `schemaVersion`, `queryId`, `phase`, `status`, `resultComplete`, `rowsEmitted`, and `bytesEmitted`. On failures after reservation it also contains `diagnosticCode`. JDBC exceptions add `sqlState` (JSON null when the driver supplies none) and `vendorCode`, including 0 when that is the driver's code. `phase` is the last processing stage reached: `connect`, `prepare`, `execute`, `metadata`, `fetch`, or `complete`. It remains `complete` after a successful query even when a row or byte limit made `resultComplete` false. Diagnostic codes are `JDBC_TIMEOUT`, `JDBC_ERROR`, `INVALID_REQUEST`, and `INTERNAL_ERROR`. The tool's SQLState values are `MKR01` for duplicate result labels, `MKR02` for an unsupported Oracle time-zone type, and `MKR03` for an unsupported JDBC result type. Other SQLState and vendorCode values are supplied by the driver. Raw exception messages, SQL text, and credentials are omitted.
 
 Successful status example:
 
