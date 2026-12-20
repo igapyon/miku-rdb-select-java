@@ -11,7 +11,7 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.4.3.jar --help
+java -jar target/miku-rdb-select-0.4.5.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
@@ -38,7 +38,7 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 Pass one JSON request encoded as UTF-8 through standard input or supply a UTF-8 JSON file via `--input`. Both input methods use the same encoding requirement.
 
 ```sh
-java -jar target/miku-rdb-select-0.4.3.jar query \
+java -jar target/miku-rdb-select-0.4.5.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
@@ -127,7 +127,7 @@ The CLI sets JDBC transaction isolation to `Connection.TRANSACTION_READ_COMMITTE
 
 Fetch and cancellation behavior depends on the JDBC driver. On a row or byte limit, cancellation is best-effort; closing the cursor stops further application reads but does not establish that server-side work has stopped. A timeout likewise does not establish that server-side work has stopped. A single very large value can be materialized by the JDBC driver before the JSONL byte limit is evaluated. The CLI does not coordinate concurrent processes. Agents should execute queries sequentially and avoid automatic retries after timeouts.
 
-Status values include `running`, `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. A `running` status is created before JDBC work and replaced from a temporary file at processing-stage checkpoints and every 100 emitted rows; replacement is atomic when the filesystem supports it. If the CLI is still running, or was interrupted before its final update, `running` means completion is unknown; it is not safe to treat the rows as complete. A status file contains `schemaVersion`, `queryId`, `phase`, `status`, `resultComplete`, `rowsEmitted`, and `bytesEmitted`. On failures after reservation it also contains `diagnosticCode`. JDBC exceptions add `sqlState` (JSON null when the driver supplies none) and `vendorCode`, including 0 when that is the driver's code. `phase` is the last processing stage reached: `connect`, `prepare`, `execute`, `metadata`, `fetch`, or `complete`. It remains `complete` after a successful query even when a row or byte limit made `resultComplete` false. Diagnostic codes are `JDBC_TIMEOUT`, `JDBC_ERROR`, `INVALID_REQUEST`, and `INTERNAL_ERROR`. The tool's SQLState values are `MKR01` for duplicate result labels, `MKR02` for an unsupported Oracle time-zone type, and `MKR03` for an unsupported JDBC result type. Other SQLState and vendorCode values are supplied by the driver. Raw exception messages, SQL text, and credentials are omitted.
+Status values include `running`, `success`, `rejected`, `row_limit`, `byte_limit`, `timeout`, `sql_error`, and `internal_error`. A `running` status is created before JDBC work and replaced from a temporary file at processing-stage checkpoints and every 100 emitted rows; replacement is atomic when the filesystem supports it. If the CLI is still running, or was interrupted before its final update, `running` means completion is unknown; it is not safe to treat the rows as complete. A status file contains `schemaVersion`, `queryId`, `phase`, `subStatus`, `status`, `resultComplete`, `rowsEmitted`, and `bytesEmitted`. `subStatus` identifies the current operation, such as `connecting`, `executing_query`, `fetching_first_row`, `fetching_rows`, `closing_result_set`, `closing_statement`, `rolling_back`, or `closing_connection`; if execution stalls, it remains at the last operation entered. The first `ResultSet.next()` call uses `fetching_first_row`; the second and later calls use `fetching_rows`. This shows whether the initial fetch is stalled. Row and byte counts are checkpointed every 100 emitted rows. Leaving the fetch loop records `fetch_complete` or `fetch_limit_reached` before JDBC resources are closed. Successful and output-limit terminal statuses use `finished`; failures retain the last operation reached. On failures after reservation it also contains `diagnosticCode`. JDBC exceptions add `sqlState` (JSON null when the driver supplies none) and `vendorCode`, including 0 when that is the driver's code. `phase` is the last processing stage reached: `connect`, `prepare`, `execute`, `metadata`, `fetch`, or `complete`. It remains `complete` after a successful query even when a row or byte limit made `resultComplete` false. Diagnostic codes are `JDBC_TIMEOUT`, `JDBC_ERROR`, `INVALID_REQUEST`, and `INTERNAL_ERROR`. The tool's SQLState values are `MKR01` for duplicate result labels, `MKR02` for an unsupported Oracle time-zone type, and `MKR03` for an unsupported JDBC result type. Other SQLState and vendorCode values are supplied by the driver. Raw exception messages, SQL text, and credentials are omitted.
 
 Successful status example:
 
@@ -136,6 +136,7 @@ Successful status example:
   "schemaVersion" : 1,
   "queryId" : "miku-rdb-query-20261219-00001",
   "phase" : "complete",
+  "subStatus" : "finished",
   "status" : "success",
   "resultComplete" : true,
   "rowsEmitted" : 2,
@@ -150,6 +151,7 @@ Failure status example for a duplicate result label:
   "schemaVersion" : 1,
   "queryId" : "miku-rdb-query-20261219-00002",
   "phase" : "metadata",
+  "subStatus" : "validating_result_columns",
   "status" : "sql_error",
   "resultComplete" : false,
   "diagnosticCode" : "JDBC_ERROR",
