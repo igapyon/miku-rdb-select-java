@@ -19,7 +19,7 @@ final class JdbcSession implements AutoCloseable {
         this.loader = loader;
     }
 
-    static JdbcSession open(JsonNode config, boolean databaseMetadata) throws Exception {
+    static JdbcSession open(JsonNode config, boolean databaseMetadata, int queryTimeoutSeconds) throws Exception {
         URL driverUrl = Paths.get(config.path("driverJar").asText()).toAbsolutePath().toUri().toURL();
         URLClassLoader loader = new URLClassLoader(new URL[] { driverUrl }, JdbcSession.class.getClassLoader());
         try {
@@ -34,13 +34,20 @@ final class JdbcSession implements AutoCloseable {
             }
             if (databaseMetadata && config.path("driverClass").asText().startsWith("oracle."))
                 properties.setProperty("remarksReporting", "true");
-            Connection connection = driver.connect(config.path("url").asText(), properties);
+            String url = config.path("url").asText();
+            configureReadTimeout(url, properties, queryTimeoutSeconds);
+            Connection connection = driver.connect(url, properties);
             if (connection == null) throw new SQLException("Driver does not accept connection URL");
             return new JdbcSession(connection, loader);
         } catch (Exception error) {
             try { loader.close(); } catch (Exception closeError) { error.addSuppressed(closeError); }
             throw error;
         }
+    }
+
+    static void configureReadTimeout(String url, Properties properties, int queryTimeoutSeconds) {
+        if (url.startsWith("jdbc:oracle:thin:"))
+            properties.setProperty("oracle.jdbc.ReadTimeout", Long.toString(queryTimeoutSeconds * 2L * 1000L));
     }
 
     @Override public void close() throws Exception {

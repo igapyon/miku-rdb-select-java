@@ -14,11 +14,23 @@ public final class Main {
     static final ObjectMapper JSON = JsonSupport.MAPPER;
     static final String USAGE = CliHelp.USAGE;
     static final String HELP = CliHelp.HELP;
-    public static void main(String[] args) { System.exit(run(args, System.in, System.out, System.err)); }
+    public static void main(String[] args) {
+        ProcessWatchdog watchdog = args.length > 0 && "query".equals(args[0])
+                ? ProcessWatchdog.start(processTimeoutMillis(QueryLimits.QUERY_TIMEOUT_SECONDS)) : null;
+        System.exit(run(args, System.in, System.out, System.err, watchdog));
+    }
+
+    static long processTimeoutMillis(int queryTimeoutSeconds) {
+        return (queryTimeoutSeconds * 3L + 10L) * 1000L;
+    }
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
+        return run(args, stdin, stdout, stderr, null);
+    }
+
+    private static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr, ProcessWatchdog watchdog) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(HELP); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.5"); return 0; }
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.6"); return 0; }
         Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, databaseMetadataPath = null, connectionPath = null;
         boolean metadataWritten = false, databaseMetadataWritten = false, connectionWritten = false;
         ObjectNode status = JSON.createObjectNode();
@@ -34,10 +46,12 @@ public final class Main {
             }
             if (opts.size()!=3) throw new IllegalArgumentException(USAGE);
             Path root=Paths.get(opts.get("--project-root")).toRealPath();
+            ConnectionConfig connectionConfig = ConnectionConfig.read(opts.get("--config"));
+            int queryTimeoutSeconds = connectionConfig.queryTimeoutSeconds;
+            if (watchdog != null) watchdog.setTimeoutMillis(processTimeoutMillis(queryTimeoutSeconds));
             byte[] input = "-".equals(opts.get("--input")) ? QueryFiles.readBounded(stdin, QueryLimits.MAX_INPUT_BYTES) : QueryFiles.readBounded(Files.newInputStream(Paths.get(opts.get("--input"))), QueryLimits.MAX_INPUT_BYTES);
             QueryRequest query = QueryRequest.parse(JSON.readTree(input));
             boolean databaseMetadataRequested = query.databaseMetadata;
-            ConnectionConfig connectionConfig = ConnectionConfig.read(opts.get("--config"));
             JsonNode connection = connectionConfig.json;
             ObjectNode connectionInfo = connectionConfig.snapshot;
             QueryFiles files = QueryFiles.reserve(root, input, databaseMetadataRequested, connectionInfo);
@@ -58,11 +72,11 @@ public final class Main {
                 Files.write(connectionPath,JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(connectionInfo),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
                 connectionWritten=true;
             }
-            try (JdbcSession session = JdbcSession.open(connection, databaseMetadataRequested)) {
+            try (JdbcSession session = JdbcSession.open(connection, databaseMetadataRequested, queryTimeoutSeconds)) {
                 try {
                     execution = QueryExecutor.execute(session.connection, query, rowsPath,
                             statusPath, metadataPath, databaseMetadataPath, stem,
-                            databaseMetadataRequested, status, execution);
+                            databaseMetadataRequested, status, execution, queryTimeoutSeconds);
                     completedQueryOutcome = status.path("status").asText();
                 } finally {
                     String previousSubStatus = status.path("subStatus").asText();

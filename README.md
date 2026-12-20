@@ -11,7 +11,7 @@ Build with Maven and a JDK. The code targets Java 8 bytecode and has been tested
 ```sh
 mvn test
 mvn package
-java -jar target/miku-rdb-select-0.4.5.jar --help
+java -jar target/miku-rdb-select-0.4.6.jar --help
 ```
 
 The JDBC driver is provided separately. Create a local configuration file, for example `miku-rdb-select-config-sv001.json` in the project root. Root-level files matching `miku-rdb-select-config-*.json` and `.miku-rdb-select-local.json` are ignored by this repository. Configuration files at other paths require their own Git exclusion. Each file describes one connection and is selected by `--config`. Relative configuration and driver JAR paths are resolved from the current working directory. Keep connection settings and credentials out of Git.
@@ -25,11 +25,14 @@ The JDBC driver is provided separately. Create a local configuration file, for e
   "driverClass": "oracle.jdbc.OracleDriver",
   "driverJar": "/path/to/ojdbc.jar",
   "user": "reader",
-  "passwordEnv": "MIKU_RDB_PASSWORD"
+  "passwordEnv": "MIKU_RDB_PASSWORD",
+  "queryTimeoutSeconds": 180
 }
 ```
 
 `id` is a stable identifier for the connection, `displayName` is its human-readable name, and `description` can explain its purpose or usage notes. These three fields are optional metadata; the CLI currently selects the configuration by file path and does not use the metadata to connect.
+
+`queryTimeoutSeconds` is an optional 32-bit integer in seconds: omission defaults to 180, while zero or a negative value becomes 30. Non-integers and values above 1,073,741 seconds or outside the 32-bit integer range are rejected. The effective value determines the JDBC query, Oracle Thin read, and process watchdog timeouts.
 
 `passwordEnv` names an environment variable. It is optional for drivers that do not require a password. Use a dedicated database account with read-only privileges restricted to approved objects. Review function execution privileges too.
 
@@ -38,7 +41,7 @@ The JDBC driver is provided separately. Create a local configuration file, for e
 Pass one JSON request encoded as UTF-8 through standard input or supply a UTF-8 JSON file via `--input`. Both input methods use the same encoding requirement.
 
 ```sh
-java -jar target/miku-rdb-select-0.4.5.jar query \
+java -jar target/miku-rdb-select-0.4.6.jar query \
   --project-root /path/to/project \
   --config miku-rdb-select-config-sv001.json \
   --input - <<'JSON'
@@ -56,7 +59,7 @@ Each invocation uses the current Asia/Tokyo date and the first unused five-digit
 
 Result columns use JDBC type-specific getters. Character values become JSON strings, integer values and finite floating-point values become JSON numbers, booleans become JSON booleans, and SQL NULL becomes JSON null. DECIMAL and NUMERIC values are strings to preserve decimal precision. DATE, TIME and TIMESTAMP values are strings. Unsupported JDBC types, including LOBs, binary values and time-zone-aware columns, are rejected. Non-finite floating-point values are rejected.
 
-`rows.jsonl` contains one object per row and no diagnostic output. The actual filenames use the input stem followed by `-rows.jsonl`, `-status.json`, and `-metadata.json`; when `metadata.database` is `true`, `-database-metadata.json` is also written. When the connection config contains any of `id`, `displayName`, or `description`, the CLI also saves those fields in `-connection.json` and returns its absolute path as `connection` in the standard-output JSON object. This snapshot does not contain JDBC URLs, usernames, or credentials. Both `-connection.json` and `-status.json` are pretty-printed as multi-line JSON. `resultComplete` applies to the submitted SQL including any SQL row limit.
+`rows.jsonl` contains one object per row and no diagnostic output. The actual filenames use the input stem followed by `-rows.jsonl`, `-status.json`, and `-metadata.json`; when `metadata.database` is `true`, `-database-metadata.json` is also written. The CLI saves the configured `id`, `displayName`, and `description`, when present, and the effective `queryTimeoutSeconds`, `oracleReadTimeoutSeconds` (null for non-Oracle Thin connections), and `processTimeoutSeconds` in `-connection.json` and returns its absolute path as `connection` in the standard-output JSON object. This snapshot does not contain JDBC URLs, usernames, or credentials. Both `-connection.json` and `-status.json` are pretty-printed as multi-line JSON. `resultComplete` applies to the submitted SQL including any SQL row limit.
 
 For a successful run with connection metadata and database metadata enabled, stdout has this shape. Paths are absolute and use the same run stem.
 
@@ -71,13 +74,16 @@ For the two-row example, `-rows.jsonl` contains one object per physical line.
 {"ORDER_ID":102,"CUSTOMER_ID":57}
 ```
 
-The configured connection snapshot contains only the configured display metadata.
+The connection snapshot contains configured display metadata and effective timeout values.
 
 ```json
 {
   "id" : "sv001",
   "displayName" : "Sales database",
-  "description" : "Read-only reporting connection"
+  "description" : "Read-only reporting connection",
+  "queryTimeoutSeconds" : 180,
+  "oracleReadTimeoutSeconds" : 360,
+  "processTimeoutSeconds" : 550
 }
 ```
 
@@ -119,11 +125,15 @@ The two output paths share the same `queryId`; each `columns` entry remains on o
 
 ## Limits and safety
 
-The CLI uses a forward-only, read-only `ResultSet` and requests a JDBC fetch size of 100 rows. Fetch size is a driver hint, not a memory or result-size limit; drivers may interpret or ignore it. The CLI sets JDBC query timeout to 180 seconds and limits emitted output to 10,000 rows and 64 MiB of UTF-8 JSONL, counting line breaks. A row is emitted in full or not at all. It checks for another row to distinguish an exact row limit from a truncated result. When either output limit is reached, it requests statement cancellation and closes the `ResultSet`.
+The CLI uses a forward-only, read-only `ResultSet` and requests a JDBC fetch size of 100 rows. Fetch size is a driver hint, not a memory or result-size limit; drivers may interpret or ignore it. The CLI sets JDBC query timeout to the configured effective value (180 seconds by default) and limits emitted output to 10,000 rows and 64 MiB of UTF-8 JSONL, counting line breaks. A row is emitted in full or not at all. It checks for another row to distinguish an exact row limit from a truncated result. When either output limit is reached, it requests statement cancellation and closes the `ResultSet`.
 
 The CLI performs no SQL syntax or SELECT validation in this version. Send one SELECT per request. Database permissions are the access control boundary. The CLI uses `PreparedStatement` and `executeQuery()`, which alone do not guarantee read-only behavior. Restrict privileges and avoid side-effecting functions.
 
-The CLI sets JDBC transaction isolation to `Connection.TRANSACTION_READ_COMMITTED` and disables auto-commit for each connection. After result processing, including successful queries, it rolls back the transaction rather than committing query-side effects. A driver that does not support this isolation level will fail the query. The 180-second timeout is applied with `PreparedStatement.setQueryTimeout` to query execution. JDBC does not provide this CLI a portable deadline for driver connection, metadata calls, cancellation, rollback, or resource close. A driver may block in those operations, so the timeout does not bound the full process runtime.
+The CLI sets JDBC transaction isolation to `Connection.TRANSACTION_READ_COMMITTED` and disables auto-commit for each connection. After result processing, including successful queries, it rolls back the transaction rather than committing query-side effects. A driver that does not support this isolation level will fail the query. The effective query timeout is applied with `PreparedStatement.setQueryTimeout` to query execution. JDBC does not provide this CLI a portable deadline for driver connection, metadata calls, cancellation, rollback, or resource close. A driver may block in those operations, so the JDBC timeout alone does not bound the full process runtime.
+
+For Oracle JDBC Thin URLs (`jdbc:oracle:thin:`), the CLI also sets the connection property `oracle.jdbc.ReadTimeout` to twice the JDBC query timeout (360,000 milliseconds, or 360 seconds, by default), without a compile-time Oracle driver dependency. This bounds an individual socket read wait, not total query or process duration. The driver may report a read timeout as an SQL error rather than `timeout`; behavior and cleanup remain subject to Oracle driver and database validation. This setting does not apply to Oracle OCI or other JDBC drivers.
+
+The `query` process also has a last-resort deadline of three times the JDBC query timeout plus 10 seconds (550 seconds by default), measured from query command startup through shutdown. The default deadline applies until the configuration is read, after which the configured deadline is measured from the original startup time. On expiry a watchdog forcibly halts the JVM with exit code 7. Cleanup, rollback, status updates, and stdout path output may not finish; a `running` status or missing status means completion is unknown. Forced process termination does not prove that server-side work stopped. This deadline applies to all JDBC drivers and does not guarantee exact timing under JVM or operating-system stalls.
 
 Fetch and cancellation behavior depends on the JDBC driver. On a row or byte limit, cancellation is best-effort; closing the cursor stops further application reads but does not establish that server-side work has stopped. A timeout likewise does not establish that server-side work has stopped. A single very large value can be materialized by the JDBC driver before the JSONL byte limit is evaluated. The CLI does not coordinate concurrent processes. Agents should execute queries sequentially and avoid automatic retries after timeouts.
 
@@ -162,7 +172,7 @@ Failure status example for a duplicate result label:
 }
 ```
 
-Exit codes are 0 for complete results, 2 for rejected input, 3 for an output limit, 4 for timeout, 5 for SQL errors, and 6 for internal or file errors. Failures before the request file is reserved have no status or stdout path object. If status writing fails after reservation, the CLI prints `Cannot write status` and returns 6 without the path object. Other post-reservation query failures still return the path object when status writing succeeds.
+Exit codes are 0 for complete results, 2 for rejected input, 3 for an output limit, 4 for timeout, 5 for SQL errors, 6 for internal or file errors, and 7 for the process watchdog deadline. Failures before the request file is reserved have no status or stdout path object. If status writing fails after reservation, the CLI prints `Cannot write status` and returns 6 without the path object. Other post-reservation query failures still return the path object when status writing succeeds.
 
 Oracle-specific plans and Resource Manager integration are not implemented. See [TODO.md](TODO.md) for remaining work and test coverage.
 

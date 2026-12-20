@@ -350,10 +350,74 @@ class MainTest {
   }
 
 
+  @Test void nonPositiveQueryTimeoutDefaultsToThirtySeconds() {
+    assertEquals(30, QueryLimits.normalizeQueryTimeoutSeconds(0));
+    assertEquals(30, QueryLimits.normalizeQueryTimeoutSeconds(-1));
+    assertEquals(30, QueryLimits.normalizeQueryTimeoutSeconds(Integer.MIN_VALUE));
+    assertEquals(1, QueryLimits.normalizeQueryTimeoutSeconds(1));
+    assertEquals(180, QueryLimits.normalizeQueryTimeoutSeconds(180));
+  }
+
+  @Test void connectionConfigValidatesQueryTimeout() throws Exception {
+    Path file = root.resolve("config.json");
+    String base = "\"url\":\"jdbc:h2:mem:test\",\"driverClass\":\"org.h2.Driver\",\"driverJar\":\"h2.jar\"";
+    Files.write(file, ("{" + base + "}").getBytes(StandardCharsets.UTF_8));
+    assertEquals(180, ConnectionConfig.read(file.toString()).queryTimeoutSeconds);
+    for (String value : new String[] {"0", "-1", "-2147483648"}) {
+      Files.write(file, ("{" + base + ",\"queryTimeoutSeconds\":" + value + "}").getBytes(StandardCharsets.UTF_8));
+      assertEquals(30, ConnectionConfig.read(file.toString()).queryTimeoutSeconds);
+    }
+    Files.write(file, ("{" + base + ",\"queryTimeoutSeconds\":42}").getBytes(StandardCharsets.UTF_8));
+    assertEquals(42, ConnectionConfig.read(file.toString()).queryTimeoutSeconds);
+    assertEquals(42, ConnectionConfig.read(file.toString()).snapshot.path("queryTimeoutSeconds").asInt());
+    assertTrue(ConnectionConfig.read(file.toString()).snapshot.path("oracleReadTimeoutSeconds").isNull());
+    assertEquals(136, ConnectionConfig.read(file.toString()).snapshot.path("processTimeoutSeconds").asInt());
+    Files.write(file, ("{" + base + ",\"queryTimeoutSeconds\":1073741}").getBytes(StandardCharsets.UTF_8));
+    assertEquals(1073741, ConnectionConfig.read(file.toString()).queryTimeoutSeconds);
+    Files.write(file, ("{" + base + ",\"queryTimeoutSeconds\":42}").getBytes(StandardCharsets.UTF_8));
+    assertEquals(136000L, Main.processTimeoutMillis(ConnectionConfig.read(file.toString()).queryTimeoutSeconds));
+    for (String value : new String[] {"1.5", "null", "\"10\"", "1073742", "2147483647", "2147483648"}) {
+      Files.write(file, ("{" + base + ",\"queryTimeoutSeconds\":" + value + "}").getBytes(StandardCharsets.UTF_8));
+      assertThrows(IllegalArgumentException.class, () -> ConnectionConfig.read(file.toString()));
+    }
+  }
+
+  @Test void configuresOracleThinReadTimeoutOnly() {
+    java.util.Properties oracle = new java.util.Properties();
+    JdbcSession.configureReadTimeout("jdbc:oracle:thin:@localhost:1521/service", oracle, 42);
+    assertEquals("84000", oracle.getProperty("oracle.jdbc.ReadTimeout"));
+    java.util.Properties h2 = new java.util.Properties();
+    JdbcSession.configureReadTimeout("jdbc:h2:mem:test", h2, 42);
+    assertNull(h2.getProperty("oracle.jdbc.ReadTimeout"));
+    java.util.Properties oci = new java.util.Properties();
+    JdbcSession.configureReadTimeout("jdbc:oracle:oci:@service", oci, 42);
+    assertNull(oci.getProperty("oracle.jdbc.ReadTimeout"));
+  }
+
+  @Test void processWatchdogHaltsStalledJvmAndAllowsNormalExit() throws Exception {
+    String javaBin = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+    String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+    Process stalled = new ProcessBuilder(javaBin, "-cp", classpath, WatchdogProbe.class.getName()).start();
+    try {
+      assertTrue(stalled.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(7, stalled.exitValue());
+    } finally { stalled.destroyForcibly(); }
+    Process normal = new ProcessBuilder(javaBin, "-cp", classpath, WatchdogProbe.class.getName(), "normal").start();
+    try {
+      assertTrue(normal.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(0, normal.exitValue());
+    } finally { normal.destroyForcibly(); }
+    Process extended = new ProcessBuilder(javaBin, "-cp", classpath, WatchdogProbe.class.getName(), "extend").start();
+    try {
+      assertTrue(extended.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(0, extended.exitValue());
+    } finally { extended.destroyForcibly(); }
+  }
+
   @Test void reportsReleaseVersion() throws Exception {
     ByteArrayOutputStream output=new ByteArrayOutputStream();
     assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
-    assertEquals("0.4.5",output.toString("UTF-8").trim());
+    assertEquals("0.4.6",output.toString("UTF-8").trim());
   }
 
 }
