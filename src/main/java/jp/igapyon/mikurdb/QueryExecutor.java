@@ -20,7 +20,7 @@ final class QueryExecutor {
 
     static Result execute(Connection connection, QueryRequest query, Path rowsPath, Path statusPath,
             Path metadataPath, Path databaseMetadataPath, String queryId, boolean databaseMetadataRequested,
-            ObjectNode status, Result result) throws Exception {
+            ObjectNode status, Result result, int queryTimeoutSeconds) throws Exception {
         String outcome = null;
         boolean transactionOpen = false;
         try {
@@ -36,7 +36,7 @@ final class QueryExecutor {
                     ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
                  AutoCloseable statementCheckpoint = () -> cleanup(statusPath, status, "closing_statement", result)) {
                 progress(statusPath, status, "prepare", "configuring_statement");
-                statement.setQueryTimeout(QueryLimits.QUERY_TIMEOUT_SECONDS);
+                statement.setQueryTimeout(queryTimeoutSeconds);
                 statement.setFetchSize(QueryLimits.FETCH_SIZE);
                 int parameterIndex = 1;
                 for (JsonNode parameter : query.parameters) JdbcValues.bind(statement, parameterIndex++, parameter);

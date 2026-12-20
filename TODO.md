@@ -183,3 +183,16 @@ Oracle DATE/TIMESTAMP/NUMBER の実際の取得値、別名・物理列の対応
 - [ ] **中・採番効率（R2）** `QueryFiles` に stdout パス一覧生成を移し、Git の検査を候補パス単位で維持しながらプロセス起動回数を減らす。既存番号、残存 output、並行予約、Git 除外漏れのテストを維持する。
 - [ ] **低・コード整理（R3/R4）** `Main` の不要な委譲メソッドと import を削除し、テストは専用クラスを直接参照する。JSONL の行数・バイト数の二重管理を解消し、多バイト文字を含む上限ちょうどと超過を実 writer で確認する。
 - [ ] **最終確認（R6）** README と CLI help の説明を実装に揃え、`mvn clean verify`、生成 JAR の `--help` と `--version`、`git diff --check` を実施し、実際のテスト件数と残課題を記録する。
+
+## Luna 実装計画（0.4.6 タイムアウト自己レビュー後）
+
+担当: Luna。対象は commit `ad3f45ae` のタイムアウト実装です。今回の対応は以下の3項目に限定します。
+
+- [ ] 上限検証: `queryTimeoutSeconds` の正の値は最大 1,073,741 秒（`Integer.MAX_VALUE / 2000`）とする。Oracle Thin の読み取りタイムアウトをミリ秒に換算しても符号付き32-bit整数に収まるよう、全ドライバ共通の設定検証で上限超過を入力エラー（終了コード2）とする。未指定180秒、0以下30秒補正、正の範囲内の値、2倍および3倍＋10秒の計算は維持する。上限ちょうど、上限＋1、整数最大値、既存の境界値をテストする。Oracle JDBC の import や依存追加は不要。
+- [ ] CLI help: 接続設定の任意項目一覧と Oracle JSON サンプルに `queryTimeoutSeconds` を追加する。秒単位、既定180秒、0以下30秒補正、最大値、範囲外の拒否、Oracle Thin の2倍、プロセス期限の3倍＋10秒を README と help で整合させる。
+- [ ] 実効タイムアウトの出力: `-connection.json` をすべての有効な接続設定で生成し、既存の任意の id/displayName/description に加え、補正後の `queryTimeoutSeconds`、Oracle Thin の `oracleReadTimeoutSeconds`（2倍、その他のドライバは JSON null）、`processTimeoutSeconds`（3倍＋10秒）を秒単位で保存する。既定の Oracle Thin は180/360/550、0以下を補正した場合は30/60/100、Oracle Thin 以外の既定値は180/null/550となる。実際に設定する値と出力値は同じ計算結果を使用する。接続情報の任意メタデータがなくてもファイルを予約し、既存の stdout `connection` パスで返す。URL・ユーザー名・認証情報は含めない。README/help の出力契約・例と既存テストを更新し、既定値・補正値・正の指定値・非Oracle・任意メタデータなしのケースを検証する。
+- [ ] 完了確認: `mvn clean verify`、生成 JAR の `--help` と `--version`、`git diff --check` を実施し、結果を記録する。
+
+### 後日対応（今回はスキップ）
+
+- [ ] 実際の CLI 入口から接続 JSON の読み込み、指定値に基づく期限更新、停止した処理の強制終了コード7までを別 JVM で確認する結合テスト。既存の短時間 watchdog テストは維持する。Oracle 実機検証は別途残す。
