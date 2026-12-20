@@ -353,7 +353,7 @@ class MainTest {
   @Test void reportsReleaseVersion() throws Exception {
     ByteArrayOutputStream output=new ByteArrayOutputStream();
     assertEquals(0,Main.run(new String[]{"--version"},new ByteArrayInputStream(new byte[0]),new PrintStream(output),new PrintStream(new ByteArrayOutputStream())));
-    assertEquals("0.4.3",output.toString("UTF-8").trim());
+    assertEquals("0.4.5",output.toString("UTF-8").trim());
   }
 
 }

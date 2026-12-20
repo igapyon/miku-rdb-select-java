@@ -18,11 +18,12 @@ public final class Main {
 
     static int run(String[] args, InputStream stdin, PrintStream stdout, PrintStream stderr) {
         if (args.length == 1 && "--help".equals(args[0])) { stdout.println(HELP); return 0; }
-        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.3"); return 0; }
+        if (args.length == 1 && "--version".equals(args[0])) { stdout.println("0.4.5"); return 0; }
         Path inputPath = null, rowsPath = null, statusPath = null, metadataPath = null, databaseMetadataPath = null, connectionPath = null;
         boolean metadataWritten = false, databaseMetadataWritten = false, connectionWritten = false;
         ObjectNode status = JSON.createObjectNode();
         QueryExecutor.Result execution = new QueryExecutor.Result();
+        String completedQueryOutcome = null;
         int rows = 0; long bytes = 0;
         try {
             if (args.length != 7 || !"query".equals(args[0])) throw new IllegalArgumentException(USAGE);
@@ -49,6 +50,7 @@ public final class Main {
             String stem = files.queryId;
             status.put("schemaVersion",1); status.put("queryId",stem);
             status.put("phase", "connect");
+            status.put("subStatus", "connecting");
             status.put("status", "running"); status.put("resultComplete", false);
             status.put("rowsEmitted", 0); status.put("bytesEmitted", 0);
             QueryStatus.write(statusPath, status);
@@ -57,11 +59,21 @@ public final class Main {
                 connectionWritten=true;
             }
             try (JdbcSession session = JdbcSession.open(connection, databaseMetadataRequested)) {
-                execution = QueryExecutor.execute(session.connection, query, rowsPath,
-                        statusPath, metadataPath, databaseMetadataPath, stem,
-                        databaseMetadataRequested, status, execution);
+                try {
+                    execution = QueryExecutor.execute(session.connection, query, rowsPath,
+                            statusPath, metadataPath, databaseMetadataPath, stem,
+                            databaseMetadataRequested, status, execution);
+                    completedQueryOutcome = status.path("status").asText();
+                } finally {
+                    String previousSubStatus = status.path("subStatus").asText();
+                    status.put("status", "running");
+                    status.put("resultComplete", false);
+                    QueryExecutor.cleanup(statusPath, status, "closing_connection");
+                    status.put("subStatus", previousSubStatus);
+                }
             }
         } catch (Exception ex) {
+            completedQueryOutcome = null;
             boolean invalidInput = ex instanceof IllegalArgumentException
                     || ex instanceof com.fasterxml.jackson.core.JsonProcessingException;
             String outcome=ex instanceof SQLTimeoutException ? "timeout" : ex instanceof SQLException ? "sql_error" : invalidInput ? "rejected" : "internal_error";
@@ -74,10 +86,19 @@ public final class Main {
             }
             stderr.println("Query failed: "+outcome);
         }
+        if (completedQueryOutcome != null) {
+            status.put("status", completedQueryOutcome);
+            status.put("resultComplete", "success".equals(completedQueryOutcome));
+        }
         rows = execution.rows;
         bytes = execution.bytes;
         metadataWritten = execution.metadataWritten;
         databaseMetadataWritten = execution.databaseMetadataWritten;
+        if ("success".equals(status.path("status").asText())
+                || "row_limit".equals(status.path("status").asText())
+                || "byte_limit".equals(status.path("status").asText())) {
+            status.put("subStatus", "finished");
+        }
         status.put("rowsEmitted", rows); status.put("bytesEmitted", bytes);
         if(statusPath!=null) {
             try {
